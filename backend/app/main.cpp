@@ -2,6 +2,7 @@
 #include "core.hpp"
 #include "main_frame.hpp"
 #include "ui_util.hpp"
+#include "update_manager.hpp"
 
 #include <wx/app.h>
 #include <wx/cmdline.h>
@@ -10,9 +11,11 @@
 #include <wx/msgdlg.h>
 #include <wx/snglinst.h>
 #include <wx/stdpaths.h>
+#include <wx/utils.h>
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 class App : public wxApp
 {
@@ -21,10 +24,20 @@ public:
 	{
 		wxApp::OnInitCmdLine(parser);
 		parser.AddParam("database file", wxCMD_LINE_VAL_STRING, wxCMD_LINE_PARAM_OPTIONAL);
+		// used when installing an update, see UpdateManager
+		parser.AddLongOption("check-version", "", wxCMD_LINE_VAL_STRING, wxCMD_LINE_HIDDEN);
+		parser.AddLongSwitch("updated", "", wxCMD_LINE_HIDDEN);
 	}
 
 	bool OnCmdLineParsed(wxCmdLineParser& parser) override
 	{
+		wxString version;
+		if (parser.Found("check-version", &version))
+		{
+			m_checkVersion = from_wx(version);
+		}
+		m_updated = parser.Found("updated");
+
 		if (parser.GetParamCount() > 0)
 		{
 			m_database = parser.GetParam(0);
@@ -34,12 +47,20 @@ public:
 
 	bool OnInit() override
 	{
+		m_exe = to_path(wxStandardPaths::Get().GetExecutablePath());
+
 		SetAppName("task-glacier-app");
 		SetAppDisplayName("Task Glacier");
 
 		if (!wxApp::OnInit())
 		{
 			return false;
+		}
+
+		// getting this far is what is being checked. see OnRun
+		if (m_checkVersion)
+		{
+			return true;
 		}
 
 		// follow the system for light or dark mode
@@ -59,8 +80,7 @@ public:
 
 		// Two applications with the same database would overwrite each other's changes. The name is for each database, so
 		// that a development version can be used at the same time as the real one.
-		m_instance = std::make_unique<wxSingleInstanceChecker>();
-		if (m_instance->Create(wxString::Format("task-glacier-%s-%zu", wxGetUserId(), std::hash<std::string>()(from_wx(m_database)))) && m_instance->IsAnotherRunning())
+		if (is_another_running())
 		{
 			wxMessageBox("Task Glacier is already running, check the system tray.", "Task Glacier", wxOK | wxICON_INFORMATION);
 			return false;
@@ -77,6 +97,16 @@ public:
 		return open();
 	}
 
+	int OnRun() override
+	{
+		if (m_checkVersion)
+		{
+			const auto current = update::current_version();
+			return current && current == update::Version::parse(*m_checkVersion) ? VERSION_CONFIRMED : 1;
+		}
+		return wxApp::OnRun();
+	}
+
 	int OnExit() override
 	{
 		m_core.reset();
@@ -91,17 +121,38 @@ public:
 		}
 		catch (const std::exception& e)
 		{
-			wxMessageBox(to_wx(e.what()), "Unexpected Error", wxOK | wxICON_ERROR);
+			wxMessageBox(error_message(e), "Unexpected Error", wxOK | wxICON_ERROR);
 		}
 		// every change is already saved, there's no reason to exit
 		return true;
 	}
 
 private:
+	bool is_another_running()
+	{
+		// the previous version is still exiting after an update
+		for (int attempts = m_updated ? 100 : 1; attempts > 0; attempts--)
+		{
+			// this has to be created again to check again
+			m_instance = std::make_unique<wxSingleInstanceChecker>();
+
+			if (!m_instance->Create(wxString::Format("task-glacier-%s-%zu", wxGetUserId(), std::hash<std::string>()(from_wx(m_database)))) || !m_instance->IsAnotherRunning())
+			{
+				return false;
+			}
+			m_instance.reset();
+
+			if (attempts > 1)
+			{
+				wxMilliSleep(200);
+			}
+		}
+		return true;
+	}
+
 	std::filesystem::path database_path() const
 	{
-		const auto utf8 = from_wx(m_database);
-		return std::u8string(utf8.begin(), utf8.end());
+		return to_path(m_database);
 	}
 
 	// keeps asking for a backup until there's a database that works. returns false if the user gives up
@@ -133,7 +184,7 @@ private:
 			}
 		}
 
-		m_frame = new MainFrame(*m_core, database_path());
+		m_frame = new MainFrame(*m_core, database_path(), m_exe);
 		m_frame->on_restore = [this](const std::filesystem::path& backup)
 			{
 				// after the menu event is finished, because this deletes the window that it's from
@@ -171,6 +222,12 @@ private:
 			wxMessageBox("The backup could not be restored. Nothing was changed.\n\n" + error_message(e), "Task Glacier", wxOK | wxICON_ERROR);
 		}
 	}
+
+	// before an update is installed, because then the name of the file for this process is different
+	std::filesystem::path m_exe;
+
+	std::optional<std::string> m_checkVersion;
+	bool m_updated = false;
 
 	MainFrame* m_frame = nullptr;
 	wxString m_database;

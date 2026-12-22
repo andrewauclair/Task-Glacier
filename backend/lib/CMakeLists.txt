@@ -57,6 +57,9 @@ target_include_directories(task-glacier-server-lib PUBLIC .)
 
 set_target_properties(task-glacier-server-lib PROPERTIES CXX_STANDARD 23)
 
+# only for our own code. the version is different after every commit, that shouldn't build all of the dependencies again
+target_compile_definitions(task-glacier-server-lib PUBLIC APP_VERSION="${APP_VERSION}")
+
 target_link_libraries(task-glacier-server-lib PUBLIC
 	strong_type simdjson SQLiteCpp magic_enum
 )

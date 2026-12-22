@@ -28,6 +28,10 @@ public:
 	void start();
 	void run_now();
 
+	// A backup that is never deleted. A new version could change the database in a way that the previous version can't use.
+	// Finished when this returns, throws if it fails.
+	void back_up_before_update(const std::string& version);
+
 	// Modal. Changes the second folder.
 	void show_settings(wxWindow* parent);
 

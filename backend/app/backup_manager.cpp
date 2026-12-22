@@ -18,18 +18,6 @@ namespace
 	constexpr auto FOLDER_KEY = "backup/folder";
 	constexpr auto LAST_COPY_KEY = "backup/last-copy";
 
-	std::filesystem::path to_path(const wxString& text)
-	{
-		const auto utf8 = from_wx(text);
-		return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
-	}
-
-	wxString to_wx_path(const std::filesystem::path& path)
-	{
-		const auto utf8 = path.u8string();
-		return to_wx(std::string(utf8.begin(), utf8.end()));
-	}
-
 	std::optional<std::chrono::milliseconds> last_copy()
 	{
 		long long time = 0;
@@ -39,7 +27,7 @@ namespace
 
 std::optional<std::filesystem::path> pick_backup(wxWindow* parent, const std::filesystem::path& folder)
 {
-	wxFileDialog dialog(parent, "Select a Backup", to_wx_path(folder), "", "Backups (*.db3)|*.db3", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+	wxFileDialog dialog(parent, "Select a Backup", to_wx(folder), "", "Backups (*.db3)|*.db3", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 	return dialog.ShowModal() == wxID_OK ? std::optional(to_path(dialog.GetPath())) : std::nullopt;
 }
 
@@ -47,7 +35,7 @@ BackupManager::BackupManager(Core& core, const std::filesystem::path& database)
 	: m_core(&core),
 	m_folder(database.parent_path() / "backups"),
 	// the second folder could be shared by several machines
-	m_name(from_wx(to_wx_path(database.stem()) + "-" + wxGetHostName()))
+	m_name(from_wx(to_wx(database.stem()) + "-" + wxGetHostName()))
 {
 	m_timer.Bind(wxEVT_TIMER, [this](wxTimerEvent&) { run_now(); });
 }
@@ -136,6 +124,11 @@ void BackupManager::run_now()
 		[finished](std::future<Result> result) { finished(result.get()); });
 }
 
+void BackupManager::back_up_before_update(const std::string& version)
+{
+	backup::write_file(*m_core->snapshot(), m_folder / to_path(to_wx(m_name + "-before-" + version + ".db3")));
+}
+
 wxString BackupManager::second_folder() const
 {
 	return wxConfig::Get()->Read(FOLDER_KEY, wxString());
@@ -193,7 +186,7 @@ void BackupManager::show_settings(wxWindow* parent)
 		"Bugzilla API keys are not included. You will need to enter them again after restoring a backup.");
 	description->Wrap(dialog.FromDIP(480));
 
-	auto* local = new wxTextCtrl(&dialog, wxID_ANY, to_wx_path(m_folder), wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
+	auto* local = new wxTextCtrl(&dialog, wxID_ANY, to_wx(m_folder), wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
 	auto* second = new wxDirPickerCtrl(&dialog, wxID_ANY, second_folder(), "Select a folder for a second copy of the backups", wxDefaultPosition, wxDefaultSize, wxDIRP_USE_TEXTCTRL | wxDIRP_SMALL);
 	second->SetToolTip("A folder on another machine, such as a network drive. Leave this empty to only back up to this PC.");
 

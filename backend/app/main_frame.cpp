@@ -8,6 +8,7 @@
 #include "task_tree.hpp"
 #include "tray.hpp"
 #include "tray_popup.hpp"
+#include "update_manager.hpp"
 #include "ui_util.hpp"
 
 #include <wx/aboutdlg.h>
@@ -32,11 +33,12 @@ static wxString format_clock(std::chrono::milliseconds time)
 	return wxString::Format("%d:%02d:%02d", static_cast<int>(seconds / 3600), static_cast<int>(seconds / 60 % 60), static_cast<int>(seconds % 60));
 }
 
-MainFrame::MainFrame(Core& core, const std::filesystem::path& database)
+MainFrame::MainFrame(Core& core, const std::filesystem::path& database, const std::filesystem::path& exe)
 	: wxFrame(nullptr, wxID_ANY, "Task Glacier", wxDefaultPosition, wxDefaultSize),
 	m_core(&core),
 	m_backup(std::make_unique<BackupManager>(core, database)),
 	m_bugzilla(std::make_unique<BugzillaManager>(this, core)),
+	m_updates(std::make_unique<UpdateManager>(this, exe, update::current_version(), UpdateManager::Source())),
 	m_timer(this)
 {
 	SetName("main");
@@ -51,11 +53,21 @@ MainFrame::MainFrame(Core& core, const std::filesystem::path& database)
 
 	m_activePanel = create_active_panel();
 	m_warning = new wxInfoBar(this);
+	m_updateBar = new wxInfoBar(this);
+	m_updateBar->AddButton(wxID_APPLY, "Update and Restart");
+	m_updateBar->AddButton(wxID_CLOSE, "Later");
+	m_updateBar->Bind(wxEVT_BUTTON, [this](wxCommandEvent& event)
+		{
+			// the bar goes away after either button
+			event.Skip();
+			m_updates->prepare();
+		}, wxID_APPLY);
 	m_tabs = new wxAuiNotebook(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxAUI_NB_TOP | wxAUI_NB_TAB_SPLIT | wxAUI_NB_TAB_MOVE | wxAUI_NB_SCROLL_BUTTONS | wxAUI_NB_CLOSE_ON_ALL_TABS | wxAUI_NB_MIDDLE_CLICK_CLOSE | wxBORDER_NONE);
 
 	auto* sizer = new wxBoxSizer(wxVERTICAL);
 	sizer->Add(m_activePanel, wxSizerFlags().Expand());
 	sizer->Add(m_warning, wxSizerFlags().Expand());
+	sizer->Add(m_updateBar, wxSizerFlags().Expand());
 	sizer->Add(m_tabs, wxSizerFlags(1).Expand());
 	SetSizer(sizer);
 
@@ -75,6 +87,10 @@ MainFrame::MainFrame(Core& core, const std::filesystem::path& database)
 
 	m_backup->on_finished = [this]() { update_backup_status(); };
 	m_bugzilla->on_status = [this](const wxString& status) { SetStatusText(status, 0); };
+
+	m_updates->on_status = [this](const wxString& status) { SetStatusText(status, 0); };
+	m_updates->on_available = [this](const update::Version& version, const wxString& location) { show_update(to_wx(version.text()), location); };
+	m_updates->on_ready = [this](const update::Version& version) { install_update(version.text()); };
 
 	core.on_change = [this]() { schedule_refresh(); };
 
@@ -112,12 +128,44 @@ MainFrame::MainFrame(Core& core, const std::filesystem::path& database)
 
 	SetStatusText(m_backup->status(), 1);
 	m_backup->start();
+	m_updates->start();
 }
 
 MainFrame::~MainFrame()
 {
 	m_core->on_change = nullptr;
 	delete m_popup;
+}
+
+void MainFrame::show_update(const wxString& version, const wxString& location)
+{
+	m_updateBar->ShowMessage("Task Glacier " + version + " is available " + location + ".", wxICON_INFORMATION);
+}
+
+void MainFrame::install_update(const std::string& version)
+{
+	// the dialog could have changes that aren't saved yet
+	if (is_dialog_open())
+	{
+		SetStatusText("Close the open dialog, and then update again", 0);
+		m_updates->check(false);
+		return;
+	}
+
+	try
+	{
+		m_backup->back_up_before_update(version);
+	}
+	catch (const std::exception& e)
+	{
+		wxMessageBox("The update was not installed because the database could not be backed up.\n\n" + error_message(e), "Updates", wxOK | wxICON_ERROR, this);
+		return;
+	}
+
+	if (m_updates->install_and_restart())
+	{
+		exit();
+	}
 }
 
 bool MainFrame::create_tab(const wxString& name)
@@ -323,6 +371,9 @@ void MainFrame::create_menus()
 	add(window, "&Reset Layout", nullptr, [this]() { reset_tabs(); });
 
 	auto* help = new wxMenu;
+	add(help, "Check for &Updates", icons::svg::refresh, [this]() { m_updates->check(true); });
+	add(help, "Update &Settings...", nullptr, [this]() { m_updates->show_settings(this); });
+	help->AppendSeparator();
 	add(help, "&About", nullptr, [this]()
 		{
 			wxAboutDialogInfo info;

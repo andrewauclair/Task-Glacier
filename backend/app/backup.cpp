@@ -135,11 +135,10 @@ std::vector<std::string> backup::expired(std::span<const std::string> files, con
 	return result;
 }
 
-fs::path backup::write(SQLite::Database& snapshot, const fs::path& folder, const std::string& name, std::chrono::year_month_day date)
+void backup::write_file(SQLite::Database& snapshot, const fs::path& file)
 {
-	fs::create_directories(folder);
+	fs::create_directories(file.parent_path());
 
-	const fs::path file = folder / file_name(name, date);
 	const fs::path temp = with_suffix(file, ".tmp");
 
 	// the previous backup is only replaced once the new one is finished and has been checked
@@ -153,7 +152,13 @@ fs::path backup::write(SQLite::Database& snapshot, const fs::path& folder, const
 	}
 	check(temp);
 	fs::rename(temp, file);
+}
 
+fs::path backup::write(SQLite::Database& snapshot, const fs::path& folder, const std::string& name, std::chrono::year_month_day date)
+{
+	const fs::path file = folder / file_name(name, date);
+
+	write_file(snapshot, file);
 	delete_expired(folder, name);
 
 	return file;

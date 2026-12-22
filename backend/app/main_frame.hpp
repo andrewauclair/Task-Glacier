@@ -15,6 +15,7 @@ class BugzillaManager;
 class TaskTree;
 class TrayIcon;
 class TrayPopup;
+class UpdateManager;
 class wxAuiNotebook;
 class wxButton;
 class wxPanel;
@@ -24,7 +25,8 @@ class wxStaticText;
 class MainFrame : public wxFrame
 {
 public:
-	MainFrame(Core& core, const std::filesystem::path& database);
+	// exe is the file to replace with an update
+	MainFrame(Core& core, const std::filesystem::path& database, const std::filesystem::path& exe);
 	~MainFrame() override;
 
 	Core& core() { return *m_core; }
@@ -54,6 +56,9 @@ private:
 	void restore_backup();
 	void update_backup_status();
 
+	void show_update(const wxString& version, const wxString& location);
+	void install_update(const std::string& version);
+
 	// everything that was changed since the last event is displayed at once
 	void schedule_refresh();
 	void refresh();
@@ -62,12 +67,14 @@ private:
 	Core* m_core;
 	std::unique_ptr<BackupManager> m_backup;
 	std::unique_ptr<BugzillaManager> m_bugzilla;
+	std::unique_ptr<UpdateManager> m_updates;
 	std::unique_ptr<TrayIcon> m_tray;
 	TrayPopup* m_popup;
 
 	wxAuiNotebook* m_tabs;
 	TaskTree* m_tasks = nullptr; // always open
 	wxInfoBar* m_warning;
+	wxInfoBar* m_updateBar;
 	std::chrono::year_month_day m_warned{};
 
 	wxPanel* m_activePanel;

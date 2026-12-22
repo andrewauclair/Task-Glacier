@@ -28,6 +28,9 @@ namespace backup
 	// Keeps the newest 30 and the last one from each month. Ignores any files that weren't created by file_name.
 	std::vector<std::string> expired(std::span<const std::string> files, const std::string& name);
 
+	// Write a snapshot to a file. If the file already exists then it's only replaced when the new one is good.
+	void write_file(SQLite::Database& snapshot, const std::filesystem::path& file);
+
 	// Create the backup for today and delete the expired ones. Returns the file.
 	std::filesystem::path write(SQLite::Database& snapshot, const std::filesystem::path& folder, const std::string& name, std::chrono::year_month_day date);
 

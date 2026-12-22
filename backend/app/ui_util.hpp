@@ -10,12 +10,24 @@
 
 #include <chrono>
 #include <exception>
+#include <filesystem>
 #include <optional>
 #include <string>
 
 // the core uses UTF-8 for all strings
 inline wxString to_wx(const std::string& text) { return wxString::FromUTF8(text); }
 inline std::string from_wx(const wxString& text) { return text.utf8_string(); }
+
+inline std::filesystem::path to_path(const wxString& text)
+{
+	const auto utf8 = from_wx(text);
+	return std::u8string(utf8.begin(), utf8.end());
+}
+inline wxString to_wx(const std::filesystem::path& path)
+{
+	const auto utf8 = path.u8string();
+	return to_wx(std::string(utf8.begin(), utf8.end()));
+}
 
 inline wxDateTime to_wx(std::chrono::milliseconds time) { return wxDateTime(wxLongLong(time.count())); }
 inline std::chrono::milliseconds from_wx(const wxDateTime& time) { return std::chrono::milliseconds(time.GetValue().GetValue()); }

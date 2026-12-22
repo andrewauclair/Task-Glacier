@@ -56,6 +56,8 @@ add_library(task-glacier-app-lib STATIC
     tray.cpp tray.hpp
     tray_popup.cpp tray_popup.hpp
     ui_util.cpp ui_util.hpp
+    update.cpp update.hpp
+    update_manager.cpp update_manager.hpp
 )
 
 target_include_directories(task-glacier-app-lib PUBLIC . ${CMAKE_CURRENT_BINARY_DIR})
@@ -69,6 +71,6 @@ if(WIN32)
     target_sources(task-glacier-app PRIVATE app.rc ${wxwidgets_SOURCE_DIR}/include/wx/msw/wx_dpi_aware_pmv2.manifest)
 endif()
 
-add_executable(task-glacier-app-tests app_test.cpp backup_test.cpp)
+add_executable(task-glacier-app-tests app_test.cpp backup_test.cpp update_test.cpp)
 target_link_libraries(task-glacier-app-tests PRIVATE task-glacier-app-lib Catch2::Catch2WithMain)
 add_test(NAME task-glacier-app-tests COMMAND task-glacier-app-tests)
