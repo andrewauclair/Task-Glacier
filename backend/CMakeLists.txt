@@ -42,3 +42,10 @@ add_subdirectory(external)
 add_subdirectory(lib)
 add_subdirectory(exe)
 add_subdirectory(test)
+
+# prototype of the server and UI combined into a single application
+option(TG_BUILD_APP "Build the wxWidgets application prototype" OFF)
+
+if(TG_BUILD_APP)
+    add_subdirectory(app)
+endif()

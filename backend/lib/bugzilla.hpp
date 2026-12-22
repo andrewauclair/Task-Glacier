@@ -56,6 +56,13 @@ public:
 
 	void perform_refresh(const RequestMessage& request, MicroTask& app, API& api, Database& database);
 
+	// The addresses that will be requested for a message. These allow everything to be downloaded before the message is
+	// processed, so that nothing has to wait on the network.
+	std::vector<std::string> addresses(const BugzillaInfoMessage& info) const;
+	std::vector<std::string> addresses(const RequestMessage& refresh) const;
+
+	const std::map<std::string, BugzillaInstance>& instances() const { return m_bugzilla; }
+
 private:
 	struct TaskChanges
 	{

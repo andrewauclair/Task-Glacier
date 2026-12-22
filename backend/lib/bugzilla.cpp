@@ -10,6 +10,85 @@
 #include <stdexcept>
 #include <string>
 
+static void apply_info(BugzillaInstance& instance, const BugzillaInfoMessage& info)
+{
+	instance.bugzillaName = info.name;
+	instance.bugzillaURL = info.URL;
+	instance.bugzillaApiKey = info.apiKey;
+	instance.bugzillaUsername = info.username;
+	instance.bugzillaRootTaskID = info.rootTaskID;
+	instance.bugzillaGroupTasksBy = info.groupTasksBy;
+	instance.bugzillaLabelToField = info.labelToField;
+}
+
+static std::string fields_address(const BugzillaInstance& instance)
+{
+	return instance.bugzillaURL + "/rest/field/bug?api_key=" + instance.bugzillaApiKey;
+}
+
+struct BugAddresses
+{
+	std::string assigned;
+	std::string cc;
+};
+
+static BugAddresses bug_addresses(const BugzillaInstance& info, RequestID requestID)
+{
+	std::string parameters = "=" + info.bugzillaUsername + "&api_key=" + info.bugzillaApiKey;
+
+	// not the initial refresh and not an internal request. only get latest changes
+	if (info.lastBugzillaRefresh.has_value() && requestID != RequestID(0))
+	{
+		// YYYY-MM-DDTHH24:MI:SSZ
+		const auto last_refresh = std::chrono::floor<std::chrono::seconds>(std::chrono::sys_time<std::chrono::milliseconds>(info.lastBugzillaRefresh.value()));
+
+		parameters += std::format("&last_change_time={:%Y-%m-%dT%H:%M:%SZ}", last_refresh);
+	}
+	else
+	{
+		// find all bugs that are not resolved for the initial refresh
+		parameters += "&resolution=---";
+	}
+
+	const std::string address = info.bugzillaURL + "/rest/bug?";
+
+	return { address + "assigned_to" + parameters, address + "cc" + parameters };
+}
+
+std::vector<std::string> Bugzilla::addresses(const BugzillaInfoMessage& info) const
+{
+	// changing the configuration also refreshes all of the bugs, see receive_info
+	auto instances = m_bugzilla;
+
+	auto& instance = instances.try_emplace(info.name, BugzillaInstance(m_nextBugzillaID)).first->second;
+	apply_info(instance, info);
+
+	std::vector<std::string> result{ fields_address(instance) };
+
+	for (auto&& [name, other] : instances)
+	{
+		const auto bugs = bug_addresses(other, RequestID(0));
+
+		result.push_back(bugs.assigned);
+		result.push_back(bugs.cc);
+	}
+	return result;
+}
+
+std::vector<std::string> Bugzilla::addresses(const RequestMessage& refresh) const
+{
+	std::vector<std::string> result;
+
+	for (auto&& [name, instance] : m_bugzilla)
+	{
+		const auto bugs = bug_addresses(instance, refresh.requestID);
+
+		result.push_back(bugs.assigned);
+		result.push_back(bugs.cc);
+	}
+	return result;
+}
+
 void Bugzilla::receive_info(const BugzillaInfoMessage& info, MicroTask& app, API& api, Database& database)
 {
 	BugzillaInstance* instance = nullptr;
@@ -24,13 +103,7 @@ void Bugzilla::receive_info(const BugzillaInfoMessage& info, MicroTask& app, API
 	
 	instance = &m_bugzilla.at(info.name);
 
-	instance->bugzillaName = info.name;
-	instance->bugzillaURL = info.URL;
-	instance->bugzillaApiKey = info.apiKey;
-	instance->bugzillaUsername = info.username;
-	instance->bugzillaRootTaskID = info.rootTaskID;
-	instance->bugzillaGroupTasksBy = info.groupTasksBy;
-	instance->bugzillaLabelToField = info.labelToField;
+	apply_info(*instance, info);
 
 	database.write_bugzilla_instance(*instance, *m_sender);
 
@@ -82,7 +155,7 @@ simdjson::dom::element Bugzilla::request_json(simdjson::dom::parser& parser, con
 void Bugzilla::load_fields(BugzillaInstance& instance)
 {
 	simdjson::dom::parser parser;
-	const auto doc = request_json(parser, instance.bugzillaURL + "/rest/field/bug?api_key=" + instance.bugzillaApiKey);
+	const auto doc = request_json(parser, fields_address(instance));
 
 	std::map<std::string, std::vector<std::string>> fields;
 
@@ -372,31 +445,14 @@ void Bugzilla::refresh(const RequestMessage& request, MicroTask& app, Database& 
 
 	for (auto&& [instanceName, info] : m_bugzilla)
 	{
-		std::string requestAddress = info.bugzillaURL + "/rest/bug?assigned_to=" + info.bugzillaUsername + "&api_key=" + info.bugzillaApiKey;
-
-		// not the initial refresh and not an internal request. only get latest changes
-		if (info.lastBugzillaRefresh.has_value() && request.requestID != RequestID(0))
-		{
-			// YYYY-MM-DDTHH24:MI:SSZ
-			const auto last_refresh = std::chrono::floor<std::chrono::seconds>(std::chrono::sys_time<std::chrono::milliseconds>(info.lastBugzillaRefresh.value()));
-
-			requestAddress += std::format("&last_change_time={:%Y-%m-%dT%H:%M:%SZ}", last_refresh);
-		}
-		else
-		{
-			// find all bugs that are not resolved for the initial refresh
-			requestAddress += "&resolution=---";
-		}
-
-		std::string ccRequestAddress = requestAddress;
-		ccRequestAddress.replace(ccRequestAddress.find("assigned_to"), std::string("assigned_to").length(), "cc");
+		const auto addresses = bug_addresses(info, request.requestID);
 
 		// make both of the requests before making any changes
 		simdjson::dom::parser assignedParser;
 		simdjson::dom::parser ccParser;
 
-		const auto assigned = request_json(assignedParser, requestAddress);
-		const auto cc = request_json(ccParser, ccRequestAddress);
+		const auto assigned = request_json(assignedParser, addresses.assigned);
+		const auto cc = request_json(ccParser, addresses.cc);
 
 		try
 		{

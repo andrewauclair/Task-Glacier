@@ -1,0 +1,6 @@
+// the first icon is the one that Windows uses for the exe
+appicon ICON "icons/app.ico"
+
+// the manifest is added by CMake
+#define wxUSE_NO_MANIFEST 1
+#include "wx/msw/wx.rc"
