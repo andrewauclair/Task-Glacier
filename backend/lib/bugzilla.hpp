@@ -19,7 +19,7 @@
 
 class MicroTask;
 class API;
-class Database;
+struct Database;
 class Task;
 
 struct BugzillaInstance
@@ -57,16 +57,26 @@ public:
 	void perform_refresh(const RequestMessage& request, MicroTask& app, API& api, Database& database);
 
 private:
-	std::pair<std::vector<Task*>, std::vector<Task*>> refresh(const RequestMessage& request, MicroTask& app, API& api, Database& database);
+	struct TaskChanges
+	{
+		std::vector<Task*> added;
+		std::vector<Task*> updated;
+	};
+
+	// changes contains everything that was changed, even if the refresh fails with an exception
+	void refresh(const RequestMessage& request, MicroTask& app, Database& database, TaskChanges& changes);
+	void process_bugs(const simdjson::dom::element& doc, BugzillaInstance& info, MicroTask& app, TaskChanges& changes);
+	void load_fields(BugzillaInstance& instance);
+
+	// the element is only valid for as long as the parser. throws with a message for the user on any failure
+	simdjson::dom::element request_json(simdjson::dom::parser& parser, const std::string& address);
 
 public:
 	void load_instance(const BugzillaInstance& instance);
 	void next_instance_id(BugzillaInstanceID next);
 
 private:
-	void build_group_by_task(BugzillaInstance& instance, MicroTask& app, API& api, TaskID parent, std::span<const std::string> groupTaskBy);
-
-	class Task* parent_task_for_bug(BugzillaInstance& instance, MicroTask& app, API& api, const simdjson::dom::element& bug, TaskID currentParent, std::span<const std::string> groupTaskBy, std::vector<Task*>& new_tasks);
+	class Task* parent_task_for_bug(MicroTask& app, const simdjson::dom::element& bug, TaskID currentParent, std::span<const std::string> groupTaskBy, std::vector<Task*>& new_tasks);
 
 	const Clock* m_clock;
 	cURL* m_curl;

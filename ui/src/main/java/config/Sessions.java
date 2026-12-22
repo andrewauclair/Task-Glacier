@@ -7,7 +7,6 @@ import dialogs.SessionEdit;
 import packets.PacketType;
 import packets.RequestID;
 import packets.TaskInfo;
-import packets.UpdateTask;
 import packets.UpdateTaskTimes;
 import util.Icons;
 
@@ -62,14 +61,19 @@ public class Sessions extends JPanel {
 
                 SessionRow session = sessionModel.data.get(row);
 
-                SessionEdit edit = new SessionEdit(mainFrame, task.id, new TaskInfo.Session(session.start, session.stop, session.timeEntry), row);
+                TaskInfo.Session current = new TaskInfo.Session(session.start, session.stop, session.timeEntry);
+                // sessions that haven't been added on the server yet don't have an index
+                SessionEdit edit = session.added ? new SessionEdit(mainFrame, task.id, current) : new SessionEdit(mainFrame, task.id, current, row);
                 edit.setVisible(true);
 
-                session.start = edit.session.startTime;
-                session.stop = edit.session.stopTime;
-                session.modified = true;
+                // not changed if the dialog was cancelled
+                if (!edit.session.startTime.equals(session.start) || !edit.session.stopTime.equals(session.stop)) {
+                    session.start = edit.session.startTime;
+                    session.stop = edit.session.stopTime;
+                    session.modified = true;
 
-                sessionModel.fireTableRowsUpdated(row, row);
+                    sessionModel.fireTableRowsUpdated(row, row);
+                }
             }
         });
 
@@ -83,7 +87,7 @@ public class Sessions extends JPanel {
 
                 row.start = add.session.startTime;
                 row.stop = add.session.stopTime;
-                row.timeEntry = new ArrayList<>(task.timeEntry);
+                row.timeEntry = inheritedTimeEntry();
                 row.added = true;
 
                 sessionModel.data.add(row);
@@ -92,10 +96,27 @@ public class Sessions extends JPanel {
         });
 
         removeSession.addActionListener(e -> {
-            int row = sessionTable.convertRowIndexToModel(sessionTable.getSelectedRow());
-            sessionModel.data.get(row).removed = true;
+            if (sessionTable.getSelectedRow() == -1) {
+                return;
+            }
 
-            sessionModel.fireTableRowsUpdated(row, row);
+            int row = sessionTable.convertRowIndexToModel(sessionTable.getSelectedRow());
+            SessionRow session = sessionModel.data.get(row);
+
+            if (session.stop.isEmpty()) {
+                JOptionPane.showMessageDialog(this, "The active session cannot be removed. Stop the task first.", "Active Session", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
+
+            // the server doesn't know about this one yet
+            if (session.added) {
+                sessionModel.data.remove(row);
+                sessionModel.fireTableRowsDeleted(row, row);
+            }
+            else {
+                session.removed = true;
+                sessionModel.fireTableRowsUpdated(row, row);
+            }
         });
 
         return panel;
@@ -182,15 +203,7 @@ public class Sessions extends JPanel {
 
         // table of sessions, of which has a table of time entries?
         // start time, stop time, time entry
-        for (TaskInfo.Session session : task.sessions) {
-            SessionRow row = new SessionRow();
-            row.start = session.startTime;
-            row.stop = session.stopTime;
-            row.timeEntry = new ArrayList<>(session.timeEntry);
-
-            sessionModel.data.add(row);
-            sessionModel.fireTableRowsInserted(sessionModel.data.size() - 1, sessionModel.data.size() - 1);
-        }
+        load();
 
         sessionTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
 
@@ -203,8 +216,9 @@ public class Sessions extends JPanel {
 
             addTimeEntry.setEnabled(sessionTable.getSelectedRow() != -1);
 
-            if (sessionTable.getSelectedRow() != -1) {
-                SessionRow session = sessionModel.data.get(sessionTable.getSelectedRow());
+            SessionRow session = selectedSession();
+
+            if (session != null) {
 
                 for (TimeData.TimeEntry entry : session.timeEntry) {
                     timeEntryModel.data.add(entry);
@@ -232,8 +246,10 @@ public class Sessions extends JPanel {
         addTimeEntry.addActionListener(e -> {
             TimeData.TimeEntry entry = TimeEntryDialog.display(parent, mainFrame.getTimeData());
 
-            if (entry != null) {
-                SessionRow session = sessionModel.data.get(sessionTable.getSelectedRow());
+            SessionRow session = selectedSession();
+
+            if (entry != null && session != null) {
+                session.modified = true;
 
                 boolean found = false;
 
@@ -262,6 +278,8 @@ public class Sessions extends JPanel {
                 }
 
                 // if we have unknown - unknown, remove it
+                session.timeEntry.removeIf(timeEntry -> timeEntry.category.id == 0);
+
                 for (int i = 0; i < timeEntryModel.data.size(); i++) {
                     if (timeEntryModel.data.get(i).category.id == 0) {
                         timeEntryModel.data.remove(i);
@@ -273,44 +291,16 @@ public class Sessions extends JPanel {
         });
 
         removeTimeEntry.addActionListener(e -> {
-            SessionRow session = sessionModel.data.get(sessionTable.getSelectedRow());
+            SessionRow session = selectedSession();
+
+            if (session == null || timeEntryTable.getSelectedRow() == -1) {
+                return;
+            }
+            session.modified = true;
 
             TimeData.TimeEntry timeEntry = session.timeEntry.get(timeEntryTable.getSelectedRow());
 
-            TimeData.TimeCode code = null;
-
-            for (TimeData.TimeEntry entry : task.timeEntry) {
-                if (entry.category.equals(timeEntry.category)) {
-                    code = entry.code;
-                    break;
-                }
-            }
-
-            if (code == null) {
-                Task parentTask = mainFrame.getTaskModel().getTask(task.parentID);
-
-                while (parentTask != null) {
-                    Optional<TimeData.TimeEntry> parentEntry = parentTask.timeEntry.stream()
-                            .filter(parentTimeEntry -> parentTimeEntry.category.equals(timeEntry.category))
-                            .findFirst();
-
-                    if (parentEntry.isPresent()) {
-                        code = parentEntry.get().code;
-
-                        break;
-                    }
-                    else {
-                        parentTask = mainFrame.getTaskModel().getTask(parentTask.parentID);
-                    }
-                }
-
-                // if we didn't find a code, show unknown
-                if (parentTask == null) {
-                    code = new TimeData.TimeCode();
-                    code.name = "Unknown";
-                    code.id = 0;
-                }
-            }
+            TimeData.TimeCode code = inheritedCode(timeEntry.category);
 
             TimeData.TimeEntry newEntry = new TimeData.TimeEntry(timeEntry.category, code);
 
@@ -321,33 +311,98 @@ public class Sessions extends JPanel {
         });
     }
 
+    // use the code from this task, or from the closest parent that has one for the category
+    private TimeData.TimeCode inheritedCode(TimeData.TimeCategory category) {
+        for (Task current = task; current != null; current = mainFrame.getTaskModel().getTask(current.parentID)) {
+            for (TimeData.TimeEntry entry : current.timeEntry) {
+                if (entry.category.equals(category)) {
+                    return entry.code;
+                }
+            }
+        }
+        return TimeData.TimeCode.unknown();
+    }
+
+    // same thing that the server does when starting a task
+    private List<TimeData.TimeEntry> inheritedTimeEntry() {
+        List<TimeData.TimeEntry> timeEntry = new ArrayList<>();
+
+        for (TimeData.TimeCategory category : mainFrame.getTimeData().getTimeCategories()) {
+            timeEntry.add(new TimeData.TimeEntry(category, inheritedCode(category)));
+        }
+        return timeEntry;
+    }
+
+    private SessionRow selectedSession() {
+        int row = sessionTable.getSelectedRow();
+
+        return row == -1 ? null : sessionModel.data.get(sessionTable.convertRowIndexToModel(row));
+    }
+
+    private void load() {
+        sessionModel.data.clear();
+
+        for (TaskInfo.Session session : task.sessions) {
+            SessionRow row = new SessionRow();
+            row.start = session.startTime;
+            row.stop = session.stopTime;
+            row.originalStart = session.startTime;
+            row.timeEntry = new ArrayList<>(session.timeEntry);
+
+            sessionModel.data.add(row);
+        }
+        sessionModel.fireTableDataChanged();
+    }
+
+    private boolean hasChanges() {
+        return sessionModel.data.stream().anyMatch(row -> row.modified || row.added || row.removed);
+    }
+
+    // The server has a new version of the task, the rows need to match it because sessions are identified by their index.
+    // Skipped if there are changes that haven't been saved, the server will reject them if the sessions don't match.
+    void taskUpdated() {
+        if (!hasChanges()) {
+            load();
+        }
+    }
+
     public void save(ServerConnection connection) {
-        List<SessionRow> removes = new ArrayList<>();
-        List<SessionRow> adds = new ArrayList<>();
+        List<SessionRow> data = sessionModel.data;
 
-        for (SessionRow row : sessionModel.data) {
+        // the server keeps the order of the sessions when editing. the index only changes when removing, and new sessions
+        // are always last. remove in reverse order so that the index of the sessions that are left don't change
+        for (int i = 0; i < data.size(); i++) {
+            SessionRow row = data.get(i);
+
+            if (row.modified && !row.added && !row.removed) {
+                sendSession(connection, PacketType.EDIT_TASK_SESSION, i, row.start, row);
+            }
+        }
+
+        for (int i = data.size() - 1; i >= 0; i--) {
+            SessionRow row = data.get(i);
+
             if (row.removed) {
-                removes.add(row);
-            }
-            else if (row.modified) {
-                connection.sendPacket(new UpdateTaskTimes(PacketType.EDIT_TASK_SESSION, RequestID.nextRequestID(), task.id, sessionModel.data.indexOf(row),
-                        row.start, row.stop));
-            }
-            else if (row.added) {
-                adds.add(row);
+                // the server only removes the session if the start time matches
+                sendSession(connection, PacketType.REMOVE_TASK_SESSION, i, row.originalStart, row);
             }
         }
 
-        removes.sort((o1, o2) -> Integer.compare(sessionModel.data.indexOf(o2), sessionModel.data.indexOf(o1)));
-
-        for (SessionRow row : removes) {
-            connection.sendPacket(new UpdateTaskTimes(PacketType.REMOVE_TASK_SESSION, RequestID.nextRequestID(), task.id, sessionModel.data.indexOf(row), row.start
-                    , row.stop));
+        for (SessionRow row : data) {
+            if (row.added) {
+                sendSession(connection, PacketType.ADD_TASK_SESSION, 0, row.start, row);
+            }
         }
 
-        for (SessionRow row : adds) {
-            connection.sendPacket(new UpdateTaskTimes(PacketType.ADD_TASK_SESSION, RequestID.nextRequestID(), task.id, 0, row.start, row.stop));
-        }
+        // go back to what the server has. we'll be updated as it responds to the changes and never send the same change twice
+        load();
+    }
+
+    private void sendSession(ServerConnection connection, PacketType type, int index, Instant start, SessionRow row) {
+        UpdateTaskTimes update = new UpdateTaskTimes(type, RequestID.nextRequestID(), task.id, index, start, row.stop);
+        update.timeEntry = new ArrayList<>(row.timeEntry);
+
+        connection.sendPacket(update);
     }
 
     public class SessionRow {
@@ -356,8 +411,15 @@ public class Sessions extends JPanel {
         public List<TimeData.TimeEntry> timeEntry = new ArrayList<>();
 
         public boolean modified = false;
-        boolean added = false;
-        boolean removed = false;
+        public boolean added = false;
+        public boolean removed = false;
+
+        public Instant getStart() {
+            return start;
+        }
+
+        // start time on the server
+        private Instant originalStart;
     }
 
     class SessionTableModel extends AbstractTableModel {

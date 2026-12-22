@@ -9,6 +9,7 @@
 #include "packets/create_task.hpp"
 #include "packets/task.hpp"
 #include "packets/update_task.hpp"
+#include "packets/update_task_times.hpp"
 #include "packets/time_entry_modify_packet.hpp"
 
 #include <vector>
@@ -41,11 +42,20 @@ private:
 	void update_task(const UpdateTaskMessage& message);
 	void request_task(const TaskMessage& message);
 
+	void add_task_session(const UpdateTaskTimesMessage& message);
+	void edit_task_session(const UpdateTaskTimesMessage& message);
+	void remove_task_session(const UpdateTaskTimesMessage& message);
+
+	void fix_child_indexes(const Task& moved);
+
+	void send_success(const RequestMessage& message);
+	void send_failure(const RequestMessage& message, const std::string& error);
+
 	void handle_basic(const BasicMessage& message);
 
 	void time_entry_modify(const TimeEntryModifyPacket& message);
 
-	DailyReportMessage create_daily_report(RequestOrigin request, int month, int day, int year);
+	DailyReport create_daily_report(std::chrono::milliseconds now, int month, int day, int year);
 	void create_weekly_report(RequestOrigin request, int month, int day, int year);
 
 	const Clock* m_clock;

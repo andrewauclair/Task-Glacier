@@ -78,7 +78,10 @@ class General extends JPanel {
         parent.addFocusListener(new FocusAdapter() {
             @Override
             public void focusLost(FocusEvent e) {
-                int newTaskID = Integer.valueOf(parent.getText());
+                if (parent.getText().isEmpty()) {
+                    return;
+                }
+                int newTaskID = Integer.parseInt(parent.getText());
                 Task parentTask = mainFrame.getTaskModel().getTask(newTaskID);
 
                 if (newTaskID == 0) {
@@ -155,25 +158,35 @@ class General extends JPanel {
         locked.setEnabled(!serverControlled.isSelected());
     }
 
-    private boolean hasChanges(Task task) {
-        return !task.name.equals(description.getText()) ||
-                task.parentID != Integer.parseInt(parent.getText()) ||
-                task.locked != locked.isSelected();
+    private TaskState selectedState() {
+        return switch ((String) status.getSelectedItem()) {
+            case "Active" -> TaskState.ACTIVE;
+            case "Finished" -> TaskState.FINISHED;
+            default -> TaskState.PENDING;
+        };
     }
 
-    public void save(Task task, UpdateTask update) {
-        if (hasChanges(task)) {
-            update.state = task.state;
+    public boolean hasChanges() {
+        return !task.name.equals(description.getText()) ||
+                task.parentID != Integer.parseInt(parent.getText()) ||
+                task.locked != locked.isSelected() ||
+                task.state != selectedState();
+    }
 
-            if (status.getSelectedItem().equals("Pending") && task.state == TaskState.FINISHED)
-            {
-                update.state = TaskState.PENDING;
-            }
-            update.locked = locked.isSelected();
-        }
+    public void save(UpdateTask update) {
+        update.name = description.getText();
+        update.parentID = Integer.parseInt(parent.getText());
+        update.locked = locked.isSelected();
+        update.state = selectedState();
     }
 
     public boolean verify() {
+        if (parent.getText().isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Parent task ID is required, use 0 for no parent", "Invalid Parent", JOptionPane.ERROR_MESSAGE);
+
+            return false;
+        }
+
         int parentID = Integer.parseInt(parent.getText());
 
         if (parentID == task.id) {
@@ -190,18 +203,7 @@ class General extends JPanel {
             return false;
         }
 
-        TaskState selectedState = TaskState.PENDING;
-
-        if (status.getSelectedItem().toString().equals("Active"))
-        {
-            selectedState = TaskState.ACTIVE;
-        }
-        else if (status.getSelectedItem().toString().equals("Finished"))
-        {
-            selectedState = TaskState.FINISHED;
-        }
-
-        if (selectedState != task.state && selectedState != TaskState.PENDING && task.state != TaskState.FINISHED) {
+        if (selectedState() != task.state && !(task.state == TaskState.FINISHED && selectedState() == TaskState.PENDING)) {
             JOptionPane.showMessageDialog(this,  "State cannot be changed unless task is finished and changing to pending", "Invalid State Selected", JOptionPane.ERROR_MESSAGE);
             return false;
         }

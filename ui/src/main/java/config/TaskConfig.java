@@ -1,6 +1,7 @@
 package config;
 
 import data.Task;
+import data.TaskModel;
 import packets.RequestID;
 import packets.UpdateTask;
 import taskglacier.MainFrame;
@@ -10,14 +11,17 @@ import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
+import java.util.function.BooleanSupplier;
 
 public class TaskConfig extends JDialog {
     public final Sessions sessions;
+    private final TaskModel.Listener taskListener;
 
     public TaskConfig(MainFrame mainFrame, Window parent, Task task) {
         super(parent);
 
         setModalityType(ModalityType.APPLICATION_MODAL);
+        setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
 
         KeyStroke ESCAPE_KEY = KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0);
 
@@ -75,7 +79,7 @@ public class TaskConfig extends JDialog {
             if (e.getValueIsAdjusting()) {
                 return;
             }
-            String name = e.getFirstIndex() != -1 ? (String) model.getValueAt(list.getSelectedRow(), 0) : "";
+            String name = list.getSelectedRow() != -1 ? (String) model.getValueAt(list.getSelectedRow(), 0) : "";
 
             layout.show(stack, name);
         });
@@ -108,40 +112,75 @@ public class TaskConfig extends JDialog {
 
         add(buttons, gbc);
 
-        Runnable saveAction = () -> {
-            // send any packets that are necessary
-            UpdateTask update = new UpdateTask(RequestID.nextRequestID(), task.id, Integer.parseInt(general.parent.getText()), general.description.getText());
-            update.indexInParent = task.indexInParent;
-            update.locked = task.locked;
-            update.timeEntry = task.timeEntry;
-            update.state = task.state;
+        BooleanSupplier saveAction = () -> {
+            // changes from the sessions below would fail for the same reason
+            if (!mainFrame.isConnected()) {
+                JOptionPane.showMessageDialog(this, "Not connected to the server. Nothing was saved.", "Not Connected", JOptionPane.ERROR_MESSAGE);
+                return false;
+            }
 
-            general.save(task, update);
-            timeEntry.save(task, update);
+            if (general.hasChanges() || timeEntry.hasChanges()) {
+                UpdateTask update = new UpdateTask(RequestID.nextRequestID(), task);
 
-            mainFrame.getConnection().sendPacket(update);
+                general.save(update);
+                timeEntry.save(update);
+
+                mainFrame.getConnection().sendPacket(update);
+            }
 
             sessions.save(mainFrame.getConnection());
+
+            return true;
         };
 
         ok.addActionListener(e -> {
-            if (!general.verify()) {
-                return;
+            if (general.verify() && saveAction.getAsBoolean()) {
+                dispose();
             }
-            saveAction.run();
-            dispose();
         });
         cancel.addActionListener(e -> dispose());
         apply.addActionListener(e -> {
-            if (!general.verify()) {
-                return;
+            if (general.verify()) {
+                saveAction.getAsBoolean();
             }
-            saveAction.run();
         });
+
+        taskListener = new TaskModel.Listener() {
+            @Override
+            public void addTask(Task added) {
+            }
+
+            @Override
+            public void updatedTask(Task updated) {
+                if (updated == task) {
+                    sessions.taskUpdated();
+                }
+            }
+
+            @Override
+            public void removeTask(Task removed) {
+            }
+
+            @Override
+            public void configComplete() {
+            }
+
+            @Override
+            public void removeAllTasks() {
+            }
+        };
+        mainFrame.getTaskModel().addListener(taskListener);
 
         setSize(550, 400);
 
         // center on the main frame
         setLocationRelativeTo(mainFrame);
+    }
+
+    @Override
+    public void dispose() {
+        MainFrame.mainFrame.getTaskModel().removeListener(taskListener);
+
+        super.dispose();
     }
 }

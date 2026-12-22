@@ -33,6 +33,8 @@ public class UnspecifiedTask extends JDialog {
         setModalityType(ModalityType.APPLICATION_MODAL);
         setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
 
+        setTitle("Unspecified Task");
+
         JButton create = new JButton("Create New Task...");
 
         create.addActionListener(e -> {
@@ -46,8 +48,6 @@ public class UnspecifiedTask extends JDialog {
         toolBar.add(search);
 
         taskID.putClientProperty(FlatClientProperties.TEXT_FIELD_TRAILING_COMPONENT, toolBar);
-
-        add(create);
 
         setLayout(new GridBagLayout());
 
@@ -104,13 +104,8 @@ public class UnspecifiedTask extends JDialog {
             change.packetType = PacketType.STOP_UNSPECIFIED_TASK;
             change.taskID = Integer.parseInt(taskID.getText());
 
-            if (mainFrame.isConnected()) {
-                mainFrame.getConnection().sendPacket(change);
-            }
-            
-            mainFrame.getTaskModel().removeUnspecifiedTask();
-
-            mainFrame.getSystemTrayDisplay().setUnspecifiedTaskState(true);
+            // the dialog is closed when the server responds with success. if it fails, a different task can be selected
+            mainFrame.getConnection().sendPacket(change);
         });
         add(done, gbc);
 
@@ -120,14 +115,21 @@ public class UnspecifiedTask extends JDialog {
         setLocationRelativeTo(mainFrame);
     }
 
-    public void close() {
-        requestID = 0;
-        openInstance = null;
-        dispose();
+    @Override
+    public void dispose() {
+        if (openInstance == this) {
+            requestID = 0;
+            openInstance = null;
+        }
+        super.dispose();
     }
 
     public void setSelectedTask(int taskID) {
         Task task = mainFrame.getTaskModel().getTask(taskID);
+
+        if (task == null) {
+            return;
+        }
 
         this.taskID.setText(String.valueOf(task.id));
         this.taskID.setToolTipText(task.name);

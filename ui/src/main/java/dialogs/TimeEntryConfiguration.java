@@ -53,6 +53,10 @@ public class TimeEntryConfiguration extends JDialog {
         categoryAdd.addActionListener(e -> {
             String name = JOptionPane.showInputDialog(this, "New Time Category Name");
 
+            if (name == null || name.isBlank() || instances.containsKey(name)) {
+                return;
+            }
+
             TimeEntryInstance instance = new TimeEntryInstance();
             instances.put(name, instance);
 
@@ -228,6 +232,10 @@ public class TimeEntryConfiguration extends JDialog {
             String currentName = (String) instance.codeTableModel.getValueAt(row, 0);
             String name = JOptionPane.showInputDialog(this, "Edit Time Code Name", currentName);
 
+            if (name == null || name.isBlank()) {
+                return;
+            }
+
             TableTimeCode existingCode = instance.codeTableModel.rows.get(row);
             existingCode.name = name;
             existingCode.modified = true;
@@ -235,6 +243,10 @@ public class TimeEntryConfiguration extends JDialog {
         });
         instance.addCode.addActionListener(e -> {
             String name = JOptionPane.showInputDialog(this, "New Time Code Name");
+
+            if (name == null || name.isBlank()) {
+                return;
+            }
 
             TableTimeCode newCode = new TableTimeCode(0, name, false);
             newCode.newCode = true;

@@ -28,8 +28,7 @@ public class CreateTask extends RequestPacket {
         super.writeToOutput(output);
 
         output.writeInt(parentID);
-        output.writeShort((short) name.length());
-        output.write(name.getBytes());
+        Packet.writeString(output, name);
 
         output.writeInt(labels.size());
 

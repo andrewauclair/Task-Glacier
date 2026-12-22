@@ -58,6 +58,10 @@ public class BugzillaConfiguration extends JDialog {
         instanceAdd.addActionListener(e -> {
             String name = JOptionPane.showInputDialog(this, "New Bugzilla Instance Name");
 
+            if (name == null || name.isBlank() || instances.containsKey(name)) {
+                return;
+            }
+
             BugzillaInstance instance = new BugzillaInstance();
             instances.put(name, instance);
 
@@ -115,6 +119,13 @@ public class BugzillaConfiguration extends JDialog {
 
         save.addActionListener(e -> {
             for (BugzillaInstance instance : instances.values()) {
+                if (instance.rootTask.getText().isEmpty()) {
+                    JOptionPane.showMessageDialog(this, "Root task is required for '" + instance.name + "'", "Invalid Root Task", JOptionPane.ERROR_MESSAGE);
+                    return;
+                }
+            }
+
+            for (BugzillaInstance instance : instances.values()) {
                 BugzillaInfo info = new BugzillaInfo(instance.instanceID, instance.name, instance.URL.getText(), instance.apiKey.getText(), instance.username.getText());
 
                 for (int i = 0; i < instance.groupByModel.getRowCount(); i++) {
@@ -135,6 +146,7 @@ public class BugzillaConfiguration extends JDialog {
 
         for (BugzillaInfo info : MainFrame.bugzillaInfo.values()) {
             BugzillaInstance instance = new BugzillaInstance();
+            instance.instanceID = info.instanceID;
             instance.name = info.name;
             instance.URL.setText(info.url);
             instance.apiKey.setText(info.apiKey);
@@ -443,7 +455,10 @@ public class BugzillaConfiguration extends JDialog {
             rootTask.addFocusListener(new FocusAdapter() {
                 @Override
                 public void focusLost(FocusEvent e) {
-                    int newTaskID = Integer.valueOf(rootTask.getText());
+                    if (rootTask.getText().isEmpty()) {
+                        return;
+                    }
+                    int newTaskID = Integer.parseInt(rootTask.getText());
                     Task selectedRootTask = mainFrame.getTaskModel().getTask(newTaskID);
 
                     if (newTaskID == 0) {

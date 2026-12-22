@@ -50,7 +50,7 @@ class TimeEntryDialog extends JDialog {
             });
         });
 
-        timeCode.addActionListener(e -> add.setEnabled(true));
+        timeCode.addActionListener(e -> add.setEnabled(timeCode.getSelectedItem() != null));
         for (TimeData.TimeCategory category : timeData.getTimeCategories()) {
             timeCategory.addItem(category.name);
         }
@@ -105,7 +105,6 @@ class TimeEntryDialog extends JDialog {
     public static TimeData.TimeEntry display(Window parent, TimeData timeData) {
         TimeEntryDialog dialog = new TimeEntryDialog(parent, timeData);
         dialog.setVisible(true);
-        System.out.println("Done");
         if (dialog.category == null || dialog.code == null) {
             return null;
         }

@@ -217,10 +217,6 @@ public class SystemTrayDisplay extends JFrame {
         unspecifiedTask.addActionListener(e -> mainFrame.startUnspecifiedTask());
     }
 
-    public void setUnspecifiedTaskState(boolean active) {
-        unspecifiedTask.setEnabled(active);
-    }
-
     private static boolean isModalDialogShowing() {
         Window[] windows = Window.getWindows();
         if (windows != null) { // don't rely on current implementation, which at least returns [0].

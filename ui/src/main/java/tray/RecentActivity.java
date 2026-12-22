@@ -21,9 +21,9 @@ import java.util.TreeSet;
 import static taskglacier.MainFrame.mainFrame;
 
 class RecentActivity extends JPanel implements TaskModel.Listener {
-    private static final LocalDate MAX_AGE = LocalDate.now(ZoneId.systemDefault()).minusDays(14);
+    private static final int MAX_AGE_DAYS = 14;
 
-    private TreeSet<History> history = new TreeSet<>(Comparator.comparing(o -> ((History) o).session.startTime).reversed());
+    private TreeSet<History> history = new TreeSet<>(Comparator.comparing((History o) -> o.session.startTime).reversed().thenComparing(o -> o.task.id));
     private DefaultTableModel model = new DefaultTableModel(0, 1) {
         @Override
         public Class<?> getColumnClass(int columnIndex) {
@@ -31,6 +31,7 @@ class RecentActivity extends JPanel implements TaskModel.Listener {
         }
     };
     private JTable table = new JTable(model);
+    private boolean updatePending = false;
 
     public RecentActivity(MainFrame mainFrame) {
         super(new BorderLayout());
@@ -103,52 +104,63 @@ class RecentActivity extends JPanel implements TaskModel.Listener {
         });
     }
 
-    @Override
-    public void addTask(Task task) {
+    private void addSessions(Task task) {
+        // the application can be open for weeks, always use the current date
+        LocalDate oldest = LocalDate.now(ZoneId.systemDefault()).minusDays(MAX_AGE_DAYS);
+
         for (TaskInfo.Session session : task.sessions) {
             LocalDate start = session.startTime.atZone(ZoneId.systemDefault()).toLocalDate();
 
-            if (start.isAfter(MAX_AGE)) {
+            if (start.isAfter(oldest)) {
                 history.add(new History(task, session));
             }
         }
-        update();
+    }
+
+    @Override
+    public void addTask(Task task) {
+        addSessions(task);
+
+        // configComplete will update once when loading
+        if (mainFrame.getTaskModel().isLoaded()) {
+            scheduleUpdate();
+        }
     }
 
     @Override
     public void removeTask(Task task) {
-        history.removeIf(history1 ->  history1.task == task);
+        history.removeIf(history1 -> history1.task == task);
+        scheduleUpdate();
     }
 
     @Override
     public void updatedTask(Task task) {
-        for (TaskInfo.Session session : task.sessions) {
-            LocalDate start = session.startTime.atZone(ZoneId.systemDefault()).toLocalDate();
-
-            if (start.isAfter(MAX_AGE)) {
-                history.add(new History(task, session));
-            }
-        }
-        update();
+        // sessions can be changed or removed, start over for this task
+        history.removeIf(history1 -> history1.task == task);
+        addSessions(task);
+        scheduleUpdate();
     }
 
     @Override
     public void configComplete() {
-        for (Task task : mainFrame.getTaskModel().getTasks()) {
-            for (TaskInfo.Session session : task.sessions) {
-                LocalDate start = session.startTime.atZone(ZoneId.systemDefault()).toLocalDate();
-
-                if (start.isAfter(MAX_AGE)) {
-                    history.add(new History(task, session));
-                }
-            }
-        }
-        update();
+        scheduleUpdate();
     }
 
     @Override
     public void removeAllTasks() {
         history.clear();
+        scheduleUpdate();
+    }
+
+    // updates usually come in groups, only update the table once
+    private void scheduleUpdate() {
+        if (!updatePending) {
+            updatePending = true;
+            SwingUtilities.invokeLater(() -> {
+                updatePending = false;
+                update();
+            });
+        }
     }
 
     private void update() {

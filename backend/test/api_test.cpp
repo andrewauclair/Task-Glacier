@@ -1172,9 +1172,9 @@ TEST_CASE("Request Daily Report", "[api][task]")
 		report.report.year = 2025;
 		report.report.startTime = date_to_ms(2, 3, 2025) + std::chrono::hours(5) + std::chrono::minutes(15);
 		report.report.times.emplace_back(TaskID(1), 0);
-		report.report.totalTime = std::chrono::minutes(30);
-		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_1, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(30));
-		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_2, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(30));
+		report.report.totalTime = std::chrono::minutes(15);
+		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_1, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(15));
+		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_2, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(15));
 
 		helper.required_messages({ &report });
 	}
@@ -1200,9 +1200,13 @@ TEST_CASE("Request Daily Report", "[api][task]")
 		report.report.year = 2025;
 		report.report.startTime = date_to_ms(2, 3, 2025) + std::chrono::hours(5) + std::chrono::minutes(15);
 		report.report.times.emplace_back(TaskID(1), 0);
-		report.report.totalTime = std::chrono::milliseconds(88200000);
-		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_1, TEST_TIME_CODE_UNKNOWN }, std::chrono::milliseconds(88200000));
-		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_2, TEST_TIME_CODE_UNKNOWN }, std::chrono::milliseconds(88200000));
+
+		// the task is still active the next day, only the time up to midnight belongs to this day
+		const auto expectedTime = range_for_date(2, 3, 2025).end - report.report.startTime;
+
+		report.report.totalTime = expectedTime;
+		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_1, TEST_TIME_CODE_UNKNOWN }, expectedTime);
+		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_2, TEST_TIME_CODE_UNKNOWN }, expectedTime);
 
 		helper.required_messages({ &report });
 	}
@@ -1248,9 +1252,9 @@ TEST_CASE("Request Daily Report", "[api][task]")
 		report.report.year = 2025;
 		report.report.startTime = date_to_ms(2, 3, 2025) + std::chrono::hours(5) + std::chrono::minutes(15);
 		report.report.times.emplace_back(TaskID(1), 0);
-		report.report.totalTime = std::chrono::minutes(30);
-		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_1, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(30));
-		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_2, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(30));
+		report.report.totalTime = std::chrono::minutes(15);
+		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_1, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(15));
+		report.report.timePerTimeEntry.emplace(TimeEntry{ TEST_TIME_CATEGORY_2, TEST_TIME_CODE_UNKNOWN }, std::chrono::minutes(15));
 
 		helper.required_messages({ &report });
 	}
@@ -2107,7 +2111,7 @@ TEST_CASE("Edit Sessions", "[api][task]")
 		helper.expect_success(edit);
 
 		edit.sessionIndex = 1;
-		edit.start = 20000ms;
+		edit.start = 1737345839870ms; // starting when the other session stops is not an overlap
 		edit.stop = 1737347639870ms;
 
 		helper.expect_success(edit);
@@ -2116,7 +2120,7 @@ TEST_CASE("Edit Sessions", "[api][task]")
 
 		taskInfo.createTime = std::chrono::milliseconds(1737344039870);
 		taskInfo.times.push_back(create_times_with_unknown_time_entry(10000ms, 1737345839870ms));
-		taskInfo.times.push_back(create_times_with_unknown_time_entry(20000ms, 1737347639870ms));
+		taskInfo.times.push_back(create_times_with_unknown_time_entry(1737345839870ms, 1737347639870ms));
 		taskInfo.state = TaskState::PENDING;
 		taskInfo.newTask = false;
 
@@ -2295,7 +2299,7 @@ TEST_CASE("Remove Sessions", "[api][task]")
 		helper.expect_success(TaskMessage(PacketType::START_TASK, helper.next_request_id(), TaskID(1)));
 		helper.expect_success(TaskMessage(PacketType::STOP_TASK, helper.next_request_id(), TaskID(1)));
 
-		auto remove = UpdateTaskTimesMessage(PacketType::REMOVE_TASK_SESSION, helper.next_request_id(), TaskID(1), 10000ms, 20000ms);
+		auto remove = UpdateTaskTimesMessage(PacketType::REMOVE_TASK_SESSION, helper.next_request_id(), TaskID(1), 1737344939870ms, 1737345839870ms);
 		remove.sessionIndex = 0;
 
 		helper.expect_success(remove);
@@ -2318,7 +2322,7 @@ TEST_CASE("Remove Sessions", "[api][task]")
 		helper.expect_success(TaskMessage(PacketType::START_TASK, helper.next_request_id(), TaskID(1)));
 		helper.expect_success(TaskMessage(PacketType::STOP_TASK, helper.next_request_id(), TaskID(1)));
 
-		auto remove = UpdateTaskTimesMessage(PacketType::REMOVE_TASK_SESSION, helper.next_request_id(), TaskID(1), 10000ms, 20000ms);
+		auto remove = UpdateTaskTimesMessage(PacketType::REMOVE_TASK_SESSION, helper.next_request_id(), TaskID(1), 1737346739870ms, 1737347639870ms);
 		remove.sessionIndex = 1;
 
 		helper.expect_success(remove);

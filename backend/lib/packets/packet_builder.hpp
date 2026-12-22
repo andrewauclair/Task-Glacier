@@ -2,6 +2,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
+#include <string_view>
 #include <vector>
 
 #include <strong_type/strong_type.hpp>
@@ -76,7 +78,10 @@ public:
 
 	void add(std::string_view str)
 	{
-		std::int16_t size = str.size();
+		// the length is sent as 16 bits, anything longer would corrupt the rest of the packet
+		str = str.substr(0, (std::numeric_limits<std::int16_t>::max)());
+
+		std::int16_t size = static_cast<std::int16_t>(str.size());
 
 		add(size);
 

@@ -14,6 +14,7 @@ import static taskglacier.MainFrame.mainFrame;
 public class StatusBar extends JPanel implements TaskModel.Listener {
     private final JLabel activeTaskDisplay = new JLabel("No Active Task");
     private Task activeTask = null;
+    private boolean connected = false;
 
     public StatusBar() {
         super(new GridBagLayout());
@@ -25,8 +26,18 @@ public class StatusBar extends JPanel implements TaskModel.Listener {
         add(activeTaskDisplay, gbc);
     }
 
+    public void setConnected(boolean connected) {
+        this.connected = connected;
+        updateDisplay(mainFrame.getTaskModel());
+    }
+
     private void updateDisplay(TaskModel taskModel) {
-        if (activeTask != null) {
+        activeTaskDisplay.setForeground(connected ? null : Color.RED);
+
+        if (!connected) {
+            activeTaskDisplay.setText("Not Connected - Changes Can't Be Saved");
+        }
+        else if (activeTask != null) {
             List<String> parents = new ArrayList<>();
 
             StringBuilder text = new StringBuilder();

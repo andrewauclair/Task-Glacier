@@ -34,6 +34,14 @@ public class TimeData {
                 .findFirst().orElse(null);
     }
 
+    // never returns null and never contains null, anything that can't be found is unknown
+    public TimeEntry findTimeEntry(int timeCategoryID, int timeCodeID) {
+        TimeCategory category = findTimeCategory(timeCategoryID);
+        TimeCode code = findTimeCode(timeCodeID);
+
+        return new TimeEntry(category != null ? category : new TimeCategory("Unknown", 0), code != null ? code : TimeCode.unknown());
+    }
+
     public TimeCode findTimeCode(int timeCodeID) {
         for (TimeCategory timeCategory : timeCategories) {
             Optional<TimeCode> result = timeCategory.timeCodes.stream()
@@ -53,6 +61,10 @@ public class TimeData {
         public boolean archived;
 
         public TimeCode() {
+        }
+
+        public static TimeCode unknown() {
+            return new TimeCode(0, "Unknown");
         }
 
         public TimeCode(int id, String name) {

@@ -5,6 +5,7 @@ add_executable(task-glacier-tests
 	packet_test.cpp
 	bugzilla_test.cpp
 	sqlite_test.cpp
+	regression_test.cpp
 
 	utils.h
 )
@@ -22,4 +23,4 @@ message("------- module path -----------: " ${CMAKE_MODULE_PATH})
 
 include(CTest)
 include(Catch)
-catch_discover_tests(task-glacier-tests)
+catch_discover_tests(task-glacier-tests)

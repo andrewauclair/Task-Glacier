@@ -26,7 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
-import static java.time.temporal.TemporalAdjusters.previous;
+import static java.time.temporal.TemporalAdjusters.previousOrSame;
 
 public class WeeklyReportPanel extends JPanel implements Dockable {
     TableModel model = new TableModel();
@@ -54,7 +54,7 @@ public class WeeklyReportPanel extends JPanel implements Dockable {
 
         LocalDate now = LocalDate.now();
 
-        LocalDate sunday = now.with(previous(DayOfWeek.SUNDAY));
+        LocalDate sunday = now.with(previousOrSame(DayOfWeek.SUNDAY));
 
         month = sunday.getMonthValue();
         day = sunday.getDayOfMonth();
@@ -105,7 +105,7 @@ public class WeeklyReportPanel extends JPanel implements Dockable {
 
         LocalDate now = LocalDate.now();
 
-        LocalDate sunday = now.with(previous(DayOfWeek.SUNDAY));
+        LocalDate sunday = now.with(previousOrSame(DayOfWeek.SUNDAY));
 
         month = sunday.getMonthValue();
         day = sunday.getDayOfMonth();
@@ -139,7 +139,7 @@ public class WeeklyReportPanel extends JPanel implements Dockable {
             request.day = day;
             request.year = year;
 
-            mainFrame.getConnection().sendPacketWhenReady(request);
+            mainFrame.getConnection().sendPacket(request);
         }
     }
 

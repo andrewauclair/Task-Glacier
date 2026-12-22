@@ -121,7 +121,7 @@ public class DailyReportPanel extends JPanel implements Dockable {
             request.day = day;
             request.year = year;
 
-            mainFrame.getConnection().sendPacketWhenReady(request);
+            mainFrame.getConnection().sendPacket(request);
         }
     }
 

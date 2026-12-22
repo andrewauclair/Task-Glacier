@@ -251,13 +251,14 @@ TEST_CASE("Update Task Times", "[message]")
 {
 	auto update = UpdateTaskTimesMessage(PacketType::EDIT_TASK_SESSION, RequestID(10), TaskID(5), 10ms, 20ms);
 	update.sessionIndex = 2;
+	update.timeEntry.push_back(TimeEntry{ TimeCategory(TimeCategoryID(1), "one"), TimeCode(TimeCodeID(2), "two") });
 
 	SECTION("pack")
 	{
-		auto verifier = PacketVerifier(update.pack(), 38);
+		auto verifier = PacketVerifier(update.pack(), 50);
 
 		verifier
-			.verify_value<std::uint32_t>(38, "packet length")
+			.verify_value<std::uint32_t>(50, "packet length")
 			.verify_value<std::uint32_t>(10, "packet ID")
 			.verify_value<std::uint32_t>(10, "request ID")
 			.verify_value<std::uint32_t>(5, "task ID")
@@ -265,13 +266,16 @@ TEST_CASE("Update Task Times", "[message]")
 			.verify_value<std::int64_t>(10, "start time")
 			.verify_value<bool>(true, "stop present")
 			.verify_value<std::int64_t>(20, "stop time")
-			.verify_value<bool>(false, "check for overlap");
+			.verify_value<bool>(false, "check for overlap")
+			.verify_value<std::uint32_t>(1, "time entry count")
+			.verify_value<std::uint32_t>(1, "time category ID")
+			.verify_value<std::uint32_t>(2, "time code ID");
 	}
 
 	SECTION("Unpack")
 	{
 		PacketTestHelper helper;
-		helper.expect_packet<UpdateTaskTimesMessage>(update, 38);
+		helper.expect_packet<UpdateTaskTimesMessage>(update, 50);
 	}
 }
 
@@ -792,4 +796,4 @@ TEST_CASE("Bugzilla Info Packet", "[message]")
 		verify_message(packet, message);
 		CHECK(result.bytes_read == 130);
 	}
-}
+}

@@ -8,30 +8,20 @@ struct DateTimeRange
 	std::chrono::milliseconds end;
 };
 
-inline std::chrono::milliseconds date_to_ms(int month, int day, int year)
-{
-	auto ymd = std::chrono::year_month_day(std::chrono::year(year), std::chrono::month(month), std::chrono::day(day));
-
-	return std::chrono::duration_cast<std::chrono::milliseconds>(static_cast<std::chrono::sys_days>(ymd).time_since_epoch());
-}
-
-// done with local time
+// start and end of the given day in local time
 inline DateTimeRange range_for_date(int month, int day, int year)
 {
-	auto ymd = std::chrono::year_month_day(std::chrono::year(year), std::chrono::month(month), std::chrono::day(day));
+	const auto ymd = std::chrono::year_month_day(std::chrono::year(year), std::chrono::month(month), std::chrono::day(day));
+	const auto local_day = static_cast<std::chrono::local_days>(ymd);
+	const auto* zone = std::chrono::current_zone();
 
-	auto days = static_cast<std::chrono::local_days>(ymd);
+	// convert each end using the offset for that day, not the offset for today. days aren't always 24 hours long
+	const auto to_ms = [zone](std::chrono::local_days days)
+		{
+			return std::chrono::duration_cast<std::chrono::milliseconds>(zone->to_sys(days, std::chrono::choose::earliest).time_since_epoch());
+		};
 
-	DateTimeRange range;
-	range.start = std::chrono::duration_cast<std::chrono::milliseconds>(days.time_since_epoch());
-
-	days += std::chrono::days(1);
-	range.end = std::chrono::duration_cast<std::chrono::milliseconds>(days.time_since_epoch());
-
-	range.start -= std::chrono::current_zone()->get_info(std::chrono::system_clock::now()).offset;
-	range.end -= std::chrono::current_zone()->get_info(std::chrono::system_clock::now()).offset;
-
-	return range;
+	return DateTimeRange{ to_ms(local_day), to_ms(local_day + std::chrono::days(1)) };
 }
 
 struct Clock

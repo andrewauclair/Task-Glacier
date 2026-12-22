@@ -6,36 +6,34 @@ import data.TimeData;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 
 public class UpdateTask extends RequestPacket {
-    private final String name;
-    public TaskState state = TaskState.PENDING;
-    public int indexInParent = 0;
-    public boolean serverControlled = false;
-    public boolean locked = false;
-    public List<TimeData.TimeEntry> timeEntry = new ArrayList<>();
-    private int taskID;
-    private int parentID;
-    private List<String> labels = new ArrayList<>();
+    private final int taskID;
+    public int parentID;
+    public String name;
+    public TaskState state;
+    public int indexInParent;
+    public boolean serverControlled;
+    public boolean locked;
+    public List<TimeData.TimeEntry> timeEntry;
+    private final List<String> labels;
 
+    // The server applies everything in this packet to the task. Always start from the current values of the task and
+    // then change what needs to change, otherwise something like moving a task would also remove its time entry.
     public UpdateTask(RequestID requestID, Task task) {
         super(requestID);
 
         taskID = task.id;
         parentID = task.parentID;
         name = task.name;
-        labels.addAll(task.labels);
-    }
-
-    public UpdateTask(RequestID requestID, int taskID, int parentID, String name) {
-        super(requestID);
-
-        this.taskID = taskID;
-        this.parentID = parentID;
-        this.name = name;
+        state = task.state;
+        indexInParent = task.indexInParent;
+        serverControlled = task.serverControlled;
+        locked = task.locked;
+        timeEntry = new ArrayList<>(task.timeEntry);
+        labels = new ArrayList<>(task.labels);
     }
 
     @Override

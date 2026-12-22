@@ -56,18 +56,21 @@ struct TimeCategories
 		{
 			if (category.id == categoryID)
 			{
+				// only return the ID and name. this ends up in every session, copying all the codes along with it is expensive
+				TimeCategory found{ category.id, category.name };
+
 				for (auto&& code : category.codes)
 				{
 					if (code.id == codeID)
 					{
-						return { category, code };
+						return { found, code };
 					}
 				}
 
-				return { category, unknownCode };
+				return { found, unknownCode };
 			}
 		}
 
 		return { unknownCategory, unknownCode };
 	}
-};
+};

@@ -5,13 +5,16 @@ import packets.TaskInfo;
 import javax.swing.*;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static taskglacier.MainFrame.mainFrame;
 
 public class TaskModel {
     private List<Task> tasks = new ArrayList<>();
+    private final Map<Integer, Task> tasksByID = new HashMap<>();
     private List<Listener> listeners = new ArrayList<>();
     private boolean loaded = false;
 
@@ -20,9 +23,7 @@ public class TaskModel {
     }
 
     public Task getTask(int taskID) {
-        return tasks.stream().filter(task -> task.id == taskID)
-                .findFirst()
-                .orElse(null);
+        return tasksByID.get(taskID);
     }
 
     public Optional<Integer> getActiveTaskID() {
@@ -32,12 +33,9 @@ public class TaskModel {
     }
 
     public boolean taskHasNonFinishedChildren(int taskID) {
-        Optional<Task> optional = tasks.stream()
-                .filter(task -> task.id == taskID)
-                .findFirst();
+        Task parent = getTask(taskID);
 
-        return optional.map(value -> value.children.stream()
-                .anyMatch(task -> task.state != TaskState.FINISHED)).orElse(false);
+        return parent != null && parent.children.stream().anyMatch(task -> task.state != TaskState.FINISHED);
     }
 
     public boolean isLoaded() {
@@ -83,15 +81,14 @@ public class TaskModel {
     }
 
     public boolean hasTask(int taskID) {
-        return tasks.stream().anyMatch(task -> task.id == taskID);
+        return tasksByID.containsKey(taskID);
     }
 
     public void receiveInfo(TaskInfo info) {
         Task task;
         boolean newTask = false;
 
-        Optional<Task> first = tasks.stream().filter(existingTask -> existingTask.id == info.taskID)
-                .findFirst();
+        Optional<Task> first = Optional.ofNullable(getTask(info.taskID));
 
         if (first.isPresent()) {
             task = first.get();
@@ -115,9 +112,9 @@ public class TaskModel {
 
         if (newTask) {
             tasks.add(task);
+            tasksByID.put(task.id, task);
 
-            Optional<Task> optionalParent = tasks.stream().filter(parent -> parent.id == info.parentID)
-                    .findFirst();
+            Optional<Task> optionalParent = Optional.ofNullable(getTask(info.parentID));
 
             if (optionalParent.isPresent()) {
                 optionalParent.get().children.add(task);
@@ -135,11 +132,8 @@ public class TaskModel {
                 listeners.forEach(listener -> listener.removeTask(task));
             }
 
-            Optional<Task> optionalOldParent = tasks.stream().filter(parent -> parent.id == task.parentID)
-                    .findFirst();
-
-            Optional<Task> optionalNewParent = tasks.stream().filter(parent -> parent.id == info.parentID)
-                    .findFirst();
+            Optional<Task> optionalOldParent = Optional.ofNullable(getTask(task.parentID));
+            Optional<Task> optionalNewParent = Optional.ofNullable(getTask(info.parentID));
 
             if (optionalOldParent.isPresent()) {
                 optionalOldParent.get().children.remove(task);
@@ -189,17 +183,13 @@ public class TaskModel {
         listeners.forEach(Listener::configComplete);
     }
 
-    public void removeUnspecifiedTask() {
-        Optional<Task> unspecified = tasks.stream().filter(task -> task.id == 0).findFirst();
-
-        if (unspecified.isPresent()) {
-            listeners.forEach(listener -> listener.removeTask(unspecified.get()));
-        }
-    }
-
     public void clear() {
         listeners.forEach(listener -> listener.removeAllTasks());
         tasks.clear();
+        tasksByID.clear();
+
+        // the next connection needs to load everything before the listeners are told about it
+        loaded = false;
     }
 
     public interface Listener {

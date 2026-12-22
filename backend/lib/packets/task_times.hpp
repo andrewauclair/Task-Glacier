@@ -15,6 +15,16 @@ struct TaskTimes
 
 	constexpr auto operator<=>(const TaskTimes&) const = default;
 
+	// sessions that touch (one starts when the other one stops) do not overlap. sessions without a stop time never end
+	bool overlaps(std::chrono::milliseconds otherStart, std::optional<std::chrono::milliseconds> otherStop) const
+	{
+		if (stop == start || otherStop == otherStart)
+		{
+			return false;
+		}
+		return (!otherStop || start < *otherStop) && (!stop || otherStart < *stop);
+	}
+
 	friend std::ostream& operator<<(std::ostream& out, const TaskTimes& session)
 	{
 		out << "Session { start: " << session.start;

@@ -103,14 +103,19 @@ private:
 	void load_bugzilla_instances(Bugzilla& bugzilla, MicroTask& app);
 	void load_next_ids(Bugzilla& bugzilla, MicroTask& app);
 
-	void write_task_time_entry(const Task& task, PacketSender& sender);
-	void write_sessions(const Task& task, PacketSender& sender);
+	void write_task_rows(const Task& task);
 
-	void write_bugzilla_group_by(const BugzillaInstance& instance, PacketSender& sender);
-	void write_bugzilla_bug_to_task(const BugzillaInstance& instance, PacketSender& sender);
+	// run a statement with the given values bound to it. throws on failure
+	template<typename... Args>
+	void execute(const char* sql, const Args&... args);
 
-	bool execute_statement(SQLite::Statement& statement, PacketSender& sender);
+	// run some writes as a single unit. either all of them are saved, or none of them are and the client is notified.
+	// can be used inside of a larger transaction
+	template<typename Func>
+	bool write(PacketSender& sender, const char* description, Func&& func);
+
+	void add_column_if_missing(const std::string& table, const std::string& column, const std::string& definition);
 
 	SQLite::Database m_database;
 	bool m_transaction_in_progress = false;
-};
+};

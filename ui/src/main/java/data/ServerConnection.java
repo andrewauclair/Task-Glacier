@@ -17,7 +17,7 @@ import packets.RequestID;
 import packets.RequestWeeklyReport;
 import packets.TaskInfo;
 import packets.TimeEntryData;
-import packets.TimeEntryModify;
+import packets.UpdateTaskTimes;
 import packets.Version;
 import packets.WeeklyReport;
 import panels.DailyReportPanel;
@@ -26,72 +26,74 @@ import taskglacier.MainFrame;
 
 import javax.swing.*;
 import java.awt.Cursor;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.Socket;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
 
 public class ServerConnection {
+    // smallest packet is the length and packet type
+    private static final int MIN_PACKET_SIZE = 8;
+
+    private final Socket socket;
     private final DataInputStream input;
-    private final DataOutputStream output;
-    List<Packet> toSend = new ArrayList<>();
+    private final OutputStream output;
+    private boolean reportRequestPending = false;
 
-    public ServerConnection(DataInputStream input, DataOutputStream output) {
-        this.input = input;
-        this.output = output;
+    // not connected to anything, this lets code send packets without checking for a connection first
+    public ServerConnection() {
+        socket = null;
+        input = null;
+        output = null;
     }
 
-    public void sendPacketWhenReady(Packet packet) {
-        if (output != null) {
-            sendPacket(packet);
-        }
-        else {
-            toSend.add(packet);
-        }
+    public ServerConnection(Socket socket) throws IOException {
+        this.socket = socket;
+        input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        output = socket.getOutputStream();
     }
 
-    // call this from a thread
-    public void run(MainFrame mainFrame) {
-        try {
+    // call this from a thread. returns when the connection is closed
+    public void run(MainFrame mainFrame) throws IOException {
+        while (true) {
             int packetLength;
-            while ((packetLength = input.readInt()) != -1) {
-                PacketType packetType = PacketType.valueOf(input.readInt());
 
-                int expectedBytes = packetLength - 8;
-
-                byte[] bytes = new byte[expectedBytes];
-
-                int totalRead = 0;
-
-                while (totalRead < expectedBytes) {
-                    int read = input.read(bytes, totalRead, bytes.length - totalRead);
-                    if (read == -1) {
-                        totalRead = -1;
-                        break;
-                    }
-                    totalRead += read;
-                }
-
-                if (totalRead == -1) {
-                    break;
-                }
-
-                SwingUtilities.invokeLater(() -> {
-                    try {
-                        handlePacket(mainFrame, packetType, bytes);
-                    }
-                    catch (IOException e) {
-                        throw new RuntimeException(e);
-                    }
-                });
+            try {
+                packetLength = input.readInt();
             }
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
+            catch (EOFException e) {
+                // server closed the connection
+                return;
+            }
+
+            if (packetLength < MIN_PACKET_SIZE) {
+                throw new IOException("Received packet with invalid length " + packetLength);
+            }
+
+            PacketType packetType = PacketType.valueOf(input.readInt());
+
+            byte[] bytes = new byte[packetLength - MIN_PACKET_SIZE];
+            input.readFully(bytes);
+
+            SwingUtilities.invokeLater(() -> {
+                // ignore anything left over from a connection that has been closed, its tasks have already been removed
+                if (mainFrame.getConnection() != this) {
+                    return;
+                }
+
+                try {
+                    handlePacket(mainFrame, packetType, bytes);
+                }
+                catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            });
         }
     }
 
@@ -116,11 +118,6 @@ public class ServerConnection {
             MainFrame.restoreLayout();
             mainFrame.getTaskModel().configurationComplete();
             mainFrame.setCursor(Cursor.getDefaultCursor());
-
-            for (Packet packet : toSend) {
-                sendPacket(packet);
-            }
-            toSend.clear();
         }
         else if (packetType == PacketType.UNSPECIFIED_TASK_ACTIVE) {
             mainFrame.unspecifiedTaskActive();
@@ -144,8 +141,12 @@ public class ServerConnection {
         else if (packetType == PacketType.FAILURE_RESPONSE) {
             FailureResponse failure = FailureResponse.parse(new DataInputStream((new ByteArrayInputStream(bytes))));
 
-            if (AddTask.openInstance != null) {
-                AddTask.openInstance.failureResponse(failure.message);
+            // only the dialog that sent the request should handle the failure
+            if (AddTask.openInstance != null && AddTask.activeRequests.contains(failure.requestID)) {
+                AddTask.openInstance.failureResponse(failure.requestID, failure.message);
+            }
+            else if (SessionEdit.openInstance != null && SessionEdit.requestID == failure.requestID) {
+                SessionEdit.openInstance.failureResponse(failure.message);
             }
             else {
                 JOptionPane.showMessageDialog(mainFrame, failure.message, "Failure", JOptionPane.ERROR_MESSAGE);
@@ -162,7 +163,7 @@ public class ServerConnection {
                 }
             }
             if (UnspecifiedTask.openInstance != null && UnspecifiedTask.requestID == requestID) {
-                UnspecifiedTask.openInstance.close();
+                mainFrame.unspecifiedTaskStopped();
             }
             if (SessionEdit.openInstance != null && SessionEdit.requestID == requestID) {
                 SessionEdit.openInstance.successResponse();
@@ -174,60 +175,87 @@ public class ServerConnection {
         }
     }
 
-    public void close() throws IOException {
-        input.close();
-        output.close();
+    public void close() {
+        try {
+            if (socket != null) {
+                socket.close();
+            }
+        }
+        catch (IOException ignored) {
+        }
+    }
+
+    // force all daily and weekly reports to refresh
+    // this ensures they are accurate in the case that we have changed session times or time entry
+    private void requestReports() {
+        reportRequestPending = false;
+
+        for (Dockable dockable : Docking.getDockables()) {
+            if (!Docking.isDocked(dockable)) {
+                continue;
+            }
+            if (dockable instanceof DailyReportPanel dailyReport) {
+                RequestDailyReport request = new RequestDailyReport(RequestID.nextRequestID());
+                request.month = dailyReport.getMonth();
+                request.day = dailyReport.getDay();
+                request.year = dailyReport.getYear();
+
+                sendPacket(request);
+            }
+            else if (dockable instanceof WeeklyReportPanel weeklyReport) {
+                RequestWeeklyReport request = new RequestWeeklyReport(RequestID.nextRequestID());
+                request.month = weeklyReport.getMonth();
+                request.day = weeklyReport.getDay();
+                request.year = weeklyReport.getYear();
+
+                sendPacket(request);
+            }
+        }
+    }
+
+    private static boolean changesReports(Packet packet) {
+        return switch (packet.type()) {
+            case START_TASK, STOP_TASK, FINISH_TASK, UPDATE_TASK, MOVE_TASK, STOP_UNSPECIFIED_TASK, TIME_ENTRY_MODIFY, REMOVE_TASK_SESSION -> true;
+            case ADD_TASK_SESSION, EDIT_TASK_SESSION -> !((UpdateTaskTimes) packet).checkForOverlap;
+            default -> false;
+        };
     }
 
     public boolean sendPacket(Packet packet) {
-        if (output != null) {
-            // force all daily and weekly reports to refresh
-            // this ensures they are accurate in the case that we have changed session times or time entry
-            if (List.of(PacketType.START_TASK, PacketType.STOP_TASK, PacketType.FINISH_TASK, PacketType.UPDATE_TASK, PacketType.MOVE_TASK).contains(packet.type())) {
-                for (Dockable dockable : Docking.getDockables()) {
-                    if (!Docking.isDocked(dockable)) {
-                        continue;
-                    }
-                    if (dockable instanceof DailyReportPanel dailyReport) {
-                        RequestDailyReport request = new RequestDailyReport(RequestID.nextRequestID());
-                        request.month = dailyReport.getMonth();
-                        request.day = dailyReport.getDay();
-                        request.year = dailyReport.getYear();
-
-                        SwingUtilities.invokeLater(() -> sendPacket(request));
-                    }
-                    else if (dockable instanceof WeeklyReportPanel weeklyReport) {
-                        RequestWeeklyReport request = new RequestWeeklyReport(RequestID.nextRequestID());
-                        request.month = weeklyReport.getMonth();
-                        request.day = weeklyReport.getDay();
-                        request.year = weeklyReport.getYear();
-
-                        SwingUtilities.invokeLater(() -> sendPacket(request));
-                    }
-                }
-            }
-            
-            try {
-                try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                    DataOutputStream dataOutput = new DataOutputStream(this.output);
-
-                    packet.writeToOutput(new DataOutputStream(output));
-
-                    int count = output.size() + 8;
-
-                    dataOutput.writeInt(count);
-                    dataOutput.writeInt(packet.type().value());
-
-                    output.writeTo(this.output);
-                }
-
-                System.out.println("Sent packet with type: " + packet.type());
-                return true;
-            }
-            catch (IOException e) {
-                throw new RuntimeException(e);
-            }
+        if (output == null) {
+            JOptionPane.showMessageDialog(MainFrame.mainFrame, "Not connected to the server. The change was not saved.", "Not Connected", JOptionPane.ERROR_MESSAGE);
+            return false;
         }
-        return false;
+
+        try {
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            packet.writeToOutput(new DataOutputStream(body));
+
+            // Write the entire packet at once. With several small writes the operating system waits for the server to
+            // acknowledge the first one before it sends the rest, which adds a delay to every request.
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            DataOutputStream packetOutput = new DataOutputStream(bytes);
+            packetOutput.writeInt(body.size() + MIN_PACKET_SIZE);
+            packetOutput.writeInt(packet.type().value());
+            body.writeTo(packetOutput);
+
+            bytes.writeTo(output);
+            output.flush();
+        }
+        catch (IOException e) {
+            MainFrame.mainFrame.connectionLost(this, e.getMessage());
+            return false;
+        }
+
+        // wait until everything for the current event has been sent, there's no reason to request the reports more than once
+        if (changesReports(packet) && !reportRequestPending) {
+            reportRequestPending = true;
+            SwingUtilities.invokeLater(() -> {
+                if (MainFrame.mainFrame.getConnection() == this) {
+                    requestReports();
+                }
+            });
+        }
+        return true;
     }
 }

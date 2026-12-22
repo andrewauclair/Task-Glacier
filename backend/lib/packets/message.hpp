@@ -113,6 +113,13 @@ struct Message
 public:
 	Message(PacketType packetType) : m_packetType(packetType) {}
 
+	// messages are owned and destroyed through std::unique_ptr<Message>
+	virtual ~Message() = default;
+	Message(const Message&) = default;
+	Message(Message&&) = default;
+	Message& operator=(const Message&) = default;
+	Message& operator=(Message&&) = default;
+
 	PacketType packetType() const { return m_packetType; }
 
 	virtual std::vector<std::byte> pack() const = 0;

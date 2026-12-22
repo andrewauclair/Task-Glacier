@@ -2,13 +2,17 @@
 #include "api.hpp"
 #include "curl.hpp"
 #include "packet_sender_impl.hpp"
+#include "packets/error.hpp"
 #include "packets/packet_parser.hpp"
 
 #include <iostream>
 #include <cstdlib>
-#include <unordered_map>
 #include <array>
+#include <filesystem>
+#include <format>
 #include <fstream>
+#include <sstream>
+#include <thread>
 
 #include <sockpp/tcp_acceptor.h>
 
@@ -18,16 +22,43 @@
 
 #ifdef _MSC_VER
 #include <Windows.h>
+#else
+#include <netinet/tcp.h>
 #endif
 
 std::ofstream logfile;
 
 void log_message(const std::string& message)
 {
-	auto time = std::chrono::system_clock::now();
+	const auto text = std::format("[{:%m/%d/%y %H:%M:%S}] {}\n", std::chrono::system_clock::now(), message);
 
-	std::cout << std::format("[{:%m/%d/%y %H:%M:%S}] ", time) << message << '\n';
-	logfile << std::format("[{:%m/%d/%y %H:%M:%S}] ", time) << message << '\n';
+	std::cout << text;
+
+	// always flush. the last few lines before a crash are the ones we need the most
+	logfile << text << std::flush;
+}
+
+// smallest packet is the length and packet type
+constexpr std::uint32_t MIN_PACKET_SIZE = 8;
+// nothing we receive should come anywhere close to this. it protects against allocating a garbage length
+constexpr std::uint32_t MAX_PACKET_SIZE = 16 * 1024 * 1024;
+
+// returns false when the client has disconnected or the socket has failed
+bool read_exact(sockpp::tcp_socket& socket, std::byte* data, std::size_t size)
+{
+	// read_n returns the number of bytes it managed to read when the client disconnects, NOT an error
+	const auto result = socket.read_n(data, size);
+
+	if (result >= 0 && static_cast<std::size_t>(result) == size)
+	{
+		return true;
+	}
+
+	if (result < 0)
+	{
+		log_message(std::format("Error with socket: {}", socket.last_error_str()));
+	}
+	return false;
 }
 
 inline std::uint32_t read_u32(const std::vector<std::byte>& input, std::size_t index)
@@ -40,36 +71,22 @@ inline std::uint32_t read_u32(const std::vector<std::byte>& input, std::size_t i
 	return t;
 }
 
-class RequestCounter
-{
-public:
-	RequestID newID()
-	{
-		return nextID++;
-	}
-
-private:
-	RequestID nextID = RequestID(1);
-};
-
 struct curlpp_ : cURL
 {
 	// TODO probably return a JSON object
 	std::optional<std::string> execute_request(const std::string& url) override
 	{
 		try {
-			curlpp::Cleanup cleaner;
-
-			std::ostringstream ss;
-			ss << curlpp::options::Url(url);
-
 			curlpp::Easy request;
 
 			std::ostringstream os;
 			curlpp::options::WriteStream ws(&os);
 			request.setOpt(ws);
 			request.setOpt(new curlpp::options::Url(url));
-			request.setOpt(new curlpp::options::Verbose(true));
+			// requests are made on the only thread we have. never let a dead connection hang the server
+			request.setOpt(new curlpp::options::ConnectTimeout(10));
+			request.setOpt(new curlpp::options::Timeout(60));
+			request.setOpt(new curlpp::options::NoSignal(true));
 
 			request.perform();
 			return std::optional<std::string>(os.str());
@@ -88,6 +105,66 @@ struct curlpp_ : cURL
 	}
 };
 
+// handle packets until the client disconnects
+void run_connection(sockpp::tcp_socket& socket, PacketSender& sender, const Clock& clock, cURL& curl, const std::string& database_file)
+{
+	DatabaseImpl db(database_file, sender);
+
+	API api(clock, curl, db, sender);
+
+	std::vector<std::byte> input;
+
+	while (true)
+	{
+		input.resize(4);
+
+		if (!read_exact(socket, input.data(), input.size()))
+		{
+			return;
+		}
+
+		const auto length = read_u32(input, 0);
+
+		if (length < MIN_PACKET_SIZE || length > MAX_PACKET_SIZE)
+		{
+			// there's no way to find the start of the next packet after this
+			throw std::runtime_error(std::format("Received packet with invalid length {}", length));
+		}
+
+		input.resize(length);
+
+		if (!read_exact(socket, input.data() + 4, length - 4))
+		{
+			return;
+		}
+
+		// a packet that can't be handled should never take down the server
+		try
+		{
+			const ParseResult result = parse_packet(input, api.m_app.timeCategories());
+
+			if (result.packet)
+			{
+				std::ostringstream ss;
+				ss << "[RX] " << *result.packet;
+
+				log_message(ss.str());
+
+				api.process_packet(*result.packet);
+			}
+			else
+			{
+				log_message(std::format("Received packet with unknown type {}", read_u32(input, 4)));
+			}
+		}
+		catch (const std::exception& e)
+		{
+			log_message(std::format("Failed to process packet with type {}: {}", read_u32(input, 4), e.what()));
+			sender.send(std::make_unique<ErrorMessage>(std::format("Server failed to process request: {}", e.what())));
+		}
+	}
+}
+
 /*
 * task-glacier 127.0.0.1 5000 /var/lib/task-glacier.db3
 */
@@ -104,21 +181,22 @@ int main(int argc, char** argv)
 	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 #endif
 
+	// keep the log from the previous run, it's the only record of what happened if the server crashed
+	std::error_code ignore;
+	std::filesystem::rename(argv[4], std::string(argv[4]) + ".old", ignore);
+
 	logfile = std::ofstream(argv[4]);
 
 	sockpp::initialize();
 
+	curlpp::Cleanup curl_cleanup;
 	curlpp_ curl;
-	
 
 	const std::string ip_address = argv[1];
 
 	const int port = std::atoi(argv[2]);
 
-	std::stringstream arg_output;
-	arg_output << ip_address << ' ' << port << ' ' << argv[3] << ' ' << argv[4] << '\n';
-
-	log_message(arg_output.str());
+	log_message(std::format("{} {} {} {}", ip_address, port, argv[3], argv[4]));
 
 	bool hidden = argc > 5 && std::string(argv[5]) == "true";
 
@@ -129,80 +207,54 @@ int main(int argc, char** argv)
 #endif
 	}
 
-	auto acceptor = sockpp::tcp_acceptor(sockpp::inet_address(ip_address, port));
+	auto acceptor = sockpp::acceptor::create(AF_INET);
+
+	// don't let two servers share the port, they would both be writing to the same database.
+	// this is why we don't let sockpp open the acceptor, it allows sharing by default
+#ifdef _WIN32
+	acceptor.set_option(SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+	acceptor.set_option(SOL_SOCKET, SO_REUSEADDR, 1); // on linux this only allows restarting right away
+#endif
+
+	if (!acceptor.bind(sockpp::inet_address(ip_address, port)) || !acceptor.listen())
+	{
+		log_message(std::format("Failed to listen on {}:{}. {}", ip_address, port, acceptor.last_error_str()));
+		return -1;
+	}
 
 	Clock clock;
 
 	// ctrl-c app to kill it
 	while (true)
 	{
-		auto connection = acceptor.accept();
+		sockpp::tcp_socket socket(acceptor.accept());
 
-		std::cout << "Connected\n";
-
-		logfile << "Connected\n";
-
-		auto socket = std::make_unique<sockpp::tcp_socket>(std::move(connection));
-
-		auto sender = PacketSenderImpl{ socket.get() };
-		DatabaseImpl db(argv[3], sender);
-
-		API api(clock, curl, db, sender);
-
-		while (socket->is_open())
+		if (!socket)
 		{
-			auto now = clock.now();
-
-			std::vector<std::byte> input(4);
-			if (socket->read_n(input.data(), 4) == -1)
-			{
-				log_message("Error with socket");
-				log_message(std::to_string(socket->last_error()));
-
-				break;
-			}
-
-			const auto length = read_u32(input, 0);
-
-			input.resize(length);
-			if (socket->read_n(input.data() + 4, length - 4) == -1)
-			{
-				log_message("Error with socket");
-				log_message(std::to_string(socket->last_error()));
-
-				break;
-			}
-
-			ParseResult result;
-			
-			try
-			{
-				result = parse_packet(input, api.m_app.timeCategories());
-			}
-			catch (const std::exception& e)
-			{
-				std::cout << e.what() << std::endl;
-				log_message(e.what());
-			}
-			catch (...)
-			{
-				std::cout << "parse_packet failed with unknown exception" << std::endl;
-				log_message("parse_packet failed with unknown exception");
-			}
-
-			if (result.packet)
-			{
-				std::stringstream ss;
-				ss << "[RX] " << *result.packet;
-
-				log_message(ss.str());
-
-				api.process_packet(*result.packet);
-			}
+			log_message(std::format("Failed to accept connection. {}", acceptor.last_error_str()));
+			std::this_thread::sleep_for(std::chrono::seconds(1));
+			continue;
 		}
 
-		std::cout << "Disconnected\n";
+		log_message("Connected");
 
-		logfile << "Disconnected\n";
+		// send small packets right away instead of waiting on the client to acknowledge the previous one
+		socket.set_option(IPPROTO_TCP, TCP_NODELAY, 1);
+
+		PacketSenderImpl sender{ &socket };
+
+		try
+		{
+			run_connection(socket, sender, clock, curl, argv[3]);
+		}
+		catch (const std::exception& e)
+		{
+			// most likely failed to open or load the database
+			log_message(std::format("Connection failed: {}", e.what()));
+			sender.send(std::make_unique<ErrorMessage>(std::format("Server error: {}", e.what())));
+		}
+
+		log_message("Disconnected");
 	}
 }

@@ -14,6 +14,7 @@ import java.awt.*;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.Optional;
 
@@ -43,6 +44,12 @@ public class SessionEdit extends JDialog {
 
     boolean newSession = true;
     int sessionIndex = 0;
+
+    // the session before it was edited
+    private TaskInfo.Session original = null;
+    // the session we're waiting on the server to check for overlaps
+    private TaskInfo.Session pending = null;
+    private boolean closeOnSuccess = false;
 
     public SessionEdit(MainFrame mainFrame, int taskID) {
         super(mainFrame);
@@ -105,36 +112,16 @@ public class SessionEdit extends JDialog {
         add(createStopPanel(), gbc);
         gbc.gridy++;
 
-        ok.addActionListener(e -> {
-            apply.doClick();
-            cancel.doClick();
-        });
+        // Wait for the response before closing. If there is an overlap the dialog stays open so that it can be fixed.
+        ok.addActionListener(e -> checkSession(mainFrame, taskID, true));
 
         cancel.addActionListener(e -> dispose());
 
         apply.setEnabled(false);
 
-        apply.addActionListener(e -> {
-            ZonedDateTime startDate = ZonedDateTime.of(startDatePicker.getSelectedDate(), startTimePicker.getSelectedTime(), ZoneId.systemDefault());
+        apply.addActionListener(e -> checkSession(mainFrame, taskID, false));
 
-            Instant startTime = startDate.toInstant();
-            Optional<Instant> stopTime = Optional.empty();
-
-            if (stopPresent.isSelected()) {
-                ZonedDateTime stopDate = ZonedDateTime.of(stopDatePicker.getSelectedDate(), stopTimePicker.getSelectedTime(), ZoneId.systemDefault());
-
-                stopTime = Optional.of(stopDate.toInstant());
-            }
-
-            RequestID requestID = RequestID.nextRequestID();
-            SessionEdit.requestID = requestID.getId();
-            openInstance = this;
-
-            UpdateTaskTimes packet = new UpdateTaskTimes(newSession ? PacketType.ADD_TASK_SESSION : PacketType.EDIT_TASK_SESSION, requestID, taskID, sessionIndex, startTime,
-                    stopTime);
-            packet.checkForOverlap = true;
-            mainFrame.getConnection().sendPacket(packet);
-        });
+        ok.setEnabled(false);
 
         startDate.addPropertyChangeListener(e -> updateApply());
         startTime.addPropertyChangeListener(e -> updateApply());
@@ -162,52 +149,118 @@ public class SessionEdit extends JDialog {
             stopTime.setEnabled(stopPresent.isSelected());
         });
 
-        stopDate.setEnabled(false);
-        stopTime.setEnabled(false);
+        // a new session must have a stop time, starting the task is how to create a session without one
+        stopPresent.setSelected(true);
+        stopPresent.setEnabled(false);
     }
 
+    // edit a session that exists on the server
     public SessionEdit(MainFrame mainFrame, int taskID, TaskInfo.Session session, int sessionIndex) {
+        this(mainFrame, taskID, session);
+
+        this.sessionIndex = sessionIndex;
+        newSession = false;
+    }
+
+    // edit a session that has not been added on the server yet
+    public SessionEdit(MainFrame mainFrame, int taskID, TaskInfo.Session session) {
         this(mainFrame, taskID);
 
         setTitle("Edit Session");
 
         this.session = session;
-        this.sessionIndex = sessionIndex;
-        newSession = false;
+        this.original = session;
 
         ZonedDateTime startDateTime = session.startTime.atZone(ZoneId.systemDefault());
         startDatePicker.setSelectedDate(startDateTime.toLocalDate());
         startTimePicker.setSelectedTime(startDateTime.toLocalTime());
 
         stopPresent.setSelected(session.stopTime.isPresent());
+        stopDate.setEnabled(session.stopTime.isPresent());
+        stopTime.setEnabled(session.stopTime.isPresent());
 
         if (session.stopTime.isPresent()) {
-            stopDate.setEnabled(true);
-            stopTime.setEnabled(true);
-
             ZonedDateTime stopDateTime = session.stopTime.get().atZone(ZoneId.systemDefault());
             stopDatePicker.setSelectedDate(stopDateTime.toLocalDate());
             stopTimePicker.setSelectedTime(stopDateTime.toLocalTime());
         }
+
+        updateApply();
+    }
+
+    // The time picker doesn't have seconds. If the time wasn't changed then keep the original time, otherwise the seconds
+    // would be removed and the session could end up overlapping with the session before it.
+    private static Instant selectedTime(DatePicker date, TimePicker time, Optional<Instant> original) {
+        ZonedDateTime selected = ZonedDateTime.of(date.getSelectedDate(), time.getSelectedTime(), ZoneId.systemDefault());
+
+        if (original.isPresent() && original.get().atZone(ZoneId.systemDefault()).truncatedTo(ChronoUnit.MINUTES).equals(selected.truncatedTo(ChronoUnit.MINUTES))) {
+            return original.get();
+        }
+        return selected.toInstant();
+    }
+
+    private void checkSession(MainFrame mainFrame, int taskID, boolean close) {
+        Instant startTime = selectedTime(startDatePicker, startTimePicker, Optional.ofNullable(original).map(session -> session.startTime));
+        Optional<Instant> stopTime = Optional.empty();
+
+        if (stopPresent.isSelected()) {
+            stopTime = Optional.of(selectedTime(stopDatePicker, stopTimePicker, Optional.ofNullable(original).flatMap(session -> session.stopTime)));
+        }
+
+        // nothing changed since the last time it was checked
+        if (session != null && session.startTime.equals(startTime) && session.stopTime.equals(stopTime)) {
+            if (close) {
+                dispose();
+            }
+            return;
+        }
+
+        RequestID requestID = RequestID.nextRequestID();
+
+        UpdateTaskTimes packet = new UpdateTaskTimes(newSession ? PacketType.ADD_TASK_SESSION : PacketType.EDIT_TASK_SESSION, requestID, taskID, sessionIndex, startTime,
+                stopTime);
+        packet.checkForOverlap = true;
+
+        if (mainFrame.getConnection().sendPacket(packet)) {
+            SessionEdit.requestID = requestID.getId();
+            openInstance = this;
+            pending = new TaskInfo.Session(startTime, stopTime, Collections.emptyList());
+            closeOnSuccess = close;
+
+            ok.setEnabled(false);
+            apply.setEnabled(false);
+        }
+    }
+
+    public void failureResponse(String message) {
+        requestID = 0;
+        pending = null;
+
+        updateApply();
+
+        JOptionPane.showMessageDialog(this, message, "Failure", JOptionPane.ERROR_MESSAGE);
+    }
+
+    @Override
+    public void dispose() {
+        if (openInstance == this) {
+            openInstance = null;
+            requestID = 0;
+        }
+        super.dispose();
     }
 
     public void successResponse() {
         requestID = 0;
+        session = pending;
+        pending = null;
 
-        apply.setEnabled(false);
-
-        ZonedDateTime startDate = ZonedDateTime.of(startDatePicker.getSelectedDate(), startTimePicker.getSelectedTime(), ZoneId.systemDefault());
-
-        Instant startTime = startDate.toInstant();
-        Optional<Instant> stopTime = Optional.empty();
-
-        if (stopPresent.isSelected()) {
-            ZonedDateTime stopDate = ZonedDateTime.of(stopDatePicker.getSelectedDate(), stopTimePicker.getSelectedTime(), ZoneId.systemDefault());
-
-            stopTime = Optional.of(stopDate.toInstant());
+        if (closeOnSuccess) {
+            dispose();
         }
-
-        session = new TaskInfo.Session(startTime, stopTime, Collections.emptyList());
+        else {
+            ok.setEnabled(true);
+        }
     }
 
     private JPanel createStartPanel() {
@@ -282,6 +335,10 @@ public class SessionEdit extends JDialog {
         boolean startValid = startDatePicker.isDateSelected() && startTimePicker.isTimeSelected();
         boolean stopValid = !stopPresent.isSelected() || (stopDatePicker.isDateSelected() && stopTimePicker.isTimeSelected());
 
-        apply.setEnabled(startValid && stopValid);
+        // wait for the response to the last check
+        boolean waiting = pending != null;
+
+        ok.setEnabled(startValid && stopValid && !waiting);
+        apply.setEnabled(startValid && stopValid && !waiting);
     }
 }

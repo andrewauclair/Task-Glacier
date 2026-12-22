@@ -148,6 +148,8 @@ inline void verify_update_task_times(const UpdateTaskTimesMessage& expected, con
 	CHECK(expected.sessionIndex == actual.sessionIndex);
 	CHECK(expected.start == actual.start);
 	CHECK(expected.stop == actual.stop);
+	CHECK(expected.checkForOverlaps == actual.checkForOverlaps);
+	CHECK(expected.timeEntry == actual.timeEntry);
 }
 
 inline void verify_task_state_change(const TaskStateChange& expected, const TaskStateChange& actual, std::source_location location)

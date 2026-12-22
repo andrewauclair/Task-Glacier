@@ -18,6 +18,7 @@ import java.util.Optional;
 
 class TimeEntry extends JPanel {
     private final TimeData timeData;
+    private final Task task;
 
     JButton add = new JButton(Icons.addIcon16);
     JButton remove = new JButton(Icons.removeIcon16);
@@ -29,14 +30,16 @@ class TimeEntry extends JPanel {
         setLayout(new GridBagLayout());
 
         this.timeData = mainFrame.getTimeData();
+        this.task = task;
 
         remove.setEnabled(false);
 
         remove.addActionListener(e -> {
-            Row existingRow = model.data.get(table.getSelectedRow());
+            int selectedRow = table.getSelectedRow();
+            Row existingRow = model.data.get(selectedRow);
 
-            model.data.remove(table.getSelectedRow());
-            model.fireTableRowsDeleted(table.getSelectedRow(), table.getSelectedRow());
+            model.data.remove(selectedRow);
+            model.fireTableRowsDeleted(selectedRow, selectedRow);
 
             TimeData.TimeCategory category = existingRow.category;
             TimeData.TimeCode code = null;
@@ -46,7 +49,7 @@ class TimeEntry extends JPanel {
 
             while (parent != null) {
                 Optional<TimeData.TimeEntry> parentEntry = parent.timeEntry.stream()
-                        .filter(timeEntry -> timeEntry.category == existingRow.category)
+                        .filter(timeEntry -> timeEntry.category.equals(existingRow.category))
                         .findFirst();
 
                 if (parentEntry.isPresent()) {
@@ -68,8 +71,7 @@ class TimeEntry extends JPanel {
             model.data.add(new Row(category, code, true));
             model.fireTableRowsInserted(model.data.size() - 1, model.data.size() - 1);
 
-            UpdateSessionTimeCode updateCodes = new UpdateSessionTimeCode(taskConfig, taskConfig.sessions.sessionModel.data, category, code);
-            updateCodes.setVisible(true);
+            UpdateSessionTimeCode.display(taskConfig, taskConfig.sessions.sessionModel.data, category, code);
         });
 
         JPanel buttons = new JPanel(new FlowLayout());
@@ -101,7 +103,7 @@ class TimeEntry extends JPanel {
             if (entry != null) {
                 // if we already have a code from this category, remove it
                 for (int i = 0; i < model.data.size(); i++) {
-                    if (model.data.get(i).category == entry.category) {
+                    if (model.data.get(i).category.equals(entry.category)) {
                         model.data.remove(i);
                         model.fireTableRowsDeleted(i, i);
                         break;
@@ -110,8 +112,7 @@ class TimeEntry extends JPanel {
                 model.data.add(new Row(entry.category, entry.code, false));
                 model.fireTableRowsInserted(model.data.size() - 1, model.data.size() - 1);
 
-                UpdateSessionTimeCode updateCodes = new UpdateSessionTimeCode(taskConfig, taskConfig.sessions.sessionModel.data, entry.category, entry.code);
-                updateCodes.setVisible(true);
+                UpdateSessionTimeCode.display(taskConfig, taskConfig.sessions.sessionModel.data, entry.category, entry.code);
             }
         });
 
@@ -133,10 +134,7 @@ class TimeEntry extends JPanel {
             if (first.isPresent()) {
                 code = first.get().code;
 
-                if (code == null) {
-                    code = new TimeData.TimeCode();
-                    code.name = "Unknown";
-                    code.id = 0;
+                if (code.id == 0) {
                     inherited = true;
                 }
             }
@@ -193,32 +191,27 @@ class TimeEntry extends JPanel {
         return renderer;
     }
 
-    private boolean hasChanges(Task task) {
+    public boolean hasChanges() {
         List<Row> data = model.data.stream()
                 .filter(row -> !row.inherited)
                 .toList();
 
-        if (task.timeEntry.size() != data.size()) {
-            return true;
-        }
-        for (int i = 0; i < task.timeEntry.size(); i++) {
-            if (!task.timeEntry.get(i).category.equals(data.get(i).category) ||
-                    !task.timeEntry.get(i).code.equals(data.get(i).code)) {
-                return true;
-            }
-        }
-        return false;
+        // unknown codes are displayed as inherited, don't treat them as a change
+        List<TimeData.TimeEntry> current = task.timeEntry.stream()
+                .filter(entry -> entry.code.id != 0)
+                .toList();
+
+        // changing a code moves the row to the end of the list, the order doesn't matter
+        return current.size() != data.size() ||
+                !data.stream().allMatch(row -> current.contains(new TimeData.TimeEntry(row.category, row.code)));
     }
 
-    public void save(Task task, UpdateTask update) {
-        if (hasChanges(task)) {
-            update.timeEntry.clear();
+    public void save(UpdateTask update) {
+        // the list in the packet must be a copy, the task is only updated when the server says so
+        update.timeEntry = new ArrayList<>();
 
-            List<Row> data = model.data.stream()
-                    .filter(row -> !row.inherited)
-                    .toList();
-
-            for (Row row : data) {
+        for (Row row : model.data) {
+            if (!row.inherited) {
                 update.timeEntry.add(new TimeData.TimeEntry(row.category, row.code));
             }
         }

@@ -8,7 +8,6 @@ import taskglacier.MainFrame;
 import javax.swing.*;
 import javax.swing.table.TableCellRenderer;
 import javax.swing.tree.DefaultMutableTreeNode;
-import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreeNode;
 import java.awt.*;
 
@@ -17,13 +16,11 @@ public class WeeklyReportTreeTable extends JTable {
     private MainFrame mainFrame;
     private DefaultMutableTreeNode rootNode = new DefaultMutableTreeNode();
     private TreeTableModel treeTableModel;
-    private DefaultTreeModel treeModel;
 
     public WeeklyReportTreeTable() {
         treeTableModel = createTreeTableModel(rootNode);
-        treeModel = createTreeModel(rootNode);
 
-        reportBuilder = new ReportBuilder(rootNode, treeTableModel, treeModel);
+        reportBuilder = new ReportBuilder(rootNode, treeTableModel);
 
         getColumnModel().getColumn(1).setCellRenderer(new ElapsedTimeCellRenderer());
         getColumnModel().getColumn(2).setCellRenderer(new ElapsedTimeCellRenderer());
@@ -54,12 +51,6 @@ public class WeeklyReportTreeTable extends JTable {
         reportBuilder.updateForWeeklyReport(report);
     }
 
-    private DefaultTreeModel createTreeModel(TreeNode rootNode) {
-        DefaultTreeModel model = new DefaultTreeModel(rootNode);
-        model.addTreeModelListener(treeTableModel);
-        return model;
-    }
-
     private TreeTableModel createTreeTableModel(TreeNode rootNode) {
         TreeTableModel localTreeTableModel = new WeeklyReportTreeTableModel(rootNode);
 
@@ -67,20 +58,6 @@ public class WeeklyReportTreeTable extends JTable {
 //        renderer.setShowNumber(true); // true is default, this code is just for testing the false option.
 
         localTreeTableModel.bindTable(this, renderer);
-        localTreeTableModel.addExpandCollapseListener(new TreeTableModel.ExpandCollapseListener() {
-            @Override
-            public boolean nodeExpanding(TreeNode node) {
-                if (node.getChildCount() == 0) { // if a node is expanding but has no children, set it to allow no children.
-                    ((DefaultMutableTreeNode) node).setAllowsChildren(false);
-                }
-                return true;
-            }
-
-            @Override
-            public boolean nodeCollapsing(TreeNode node) {
-                return true;
-            }
-        });
         return localTreeTableModel;
     }
 }

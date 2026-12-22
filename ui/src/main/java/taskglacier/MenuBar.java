@@ -28,6 +28,8 @@ public class MenuBar extends JMenuBar {
     private final JMenuItem requestDailyReport = new JMenuItem("Request Daily Report...");
     private final JMenuItem requestWeeklyReport = new JMenuItem("Request Weekly Report...");
 
+    private final JMenuItem timeEntry = new JMenuItem("Time Entry Configuration...");
+
     private final JMenu bugzilla = new JMenu("Bugzilla");
 
     public MenuBar(MainFrame mainFrame) {
@@ -57,7 +59,6 @@ public class MenuBar extends JMenuBar {
         addBulk.addActionListener(e -> new AddTask(mainFrame, mainFrame, 0, true).setVisible(true));
         task.add(addBulk);
 
-        JMenuItem timeEntry = new JMenuItem("Time Entry Configuration...");
         task.add(timeEntry);
 
         timeEntry.addActionListener(e -> new TimeEntryConfiguration(mainFrame).setVisible(true));
@@ -141,6 +142,8 @@ public class MenuBar extends JMenuBar {
         });
         help.add(about);
         add(help);
+
+        disconnected();
 
         if (System.getenv("TASK_GLACIER_DEV_INSTANCE") != null) {
             JMenuItem random = new JMenuItem("Random Tasks");
@@ -575,6 +578,8 @@ public class MenuBar extends JMenuBar {
     }
 
     public void connected() {
+        timeEntry.setEnabled(true);
+        requestWeeklyReport.setEnabled(true);
         add.setEnabled(true);
         addBulk.setEnabled(true);
         connect.setEnabled(false);
@@ -584,6 +589,9 @@ public class MenuBar extends JMenuBar {
     }
 
     public void disconnected() {
+        addBulk.setEnabled(false);
+        timeEntry.setEnabled(false);
+        requestWeeklyReport.setEnabled(false);
         add.setEnabled(false);
         connect.setEnabled(true);
         disconnect.setEnabled(false);

@@ -5,16 +5,49 @@ import data.TimeData;
 
 import javax.swing.*;
 import java.awt.*;
-import java.awt.event.ActionEvent;
-import java.awt.event.ActionListener;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Optional;
 
+/**
+ * After changing a time code for a task, go through the sessions of the task and ask which ones should use the new code.
+ */
 public class UpdateSessionTimeCode extends JDialog {
+    private static final DateTimeFormatter FORMATTER = DateTimeFormatter.ofPattern("MM/dd/yyyy hh:mm:ss a");
+
+    private final JLabel sessionNumber = new JLabel();
+    private final JLabel sessionStart = new JLabel();
+    private final JLabel currentTimeCode = new JLabel();
+
+    // sessions that don't already use the new code
+    private final List<Sessions.SessionRow> sessions;
+    private final TimeData.TimeCategory category;
     private int currentSession = 0;
 
-    public UpdateSessionTimeCode(Window parent, List<Sessions.SessionRow> sessions, TimeData.TimeCategory category, TimeData.TimeCode newCode) {
+    // does nothing if there aren't any sessions to change
+    public static void display(Window parent, List<Sessions.SessionRow> sessions, TimeData.TimeCategory category, TimeData.TimeCode newCode) {
+        List<Sessions.SessionRow> needsChange = sessions.stream()
+                .filter(session -> !session.removed && !currentCode(session, category).equals(newCode))
+                .toList();
+
+        if (!needsChange.isEmpty()) {
+            new UpdateSessionTimeCode(parent, needsChange, category, newCode).setVisible(true);
+        }
+    }
+
+    private static TimeData.TimeCode currentCode(Sessions.SessionRow session, TimeData.TimeCategory category) {
+        return session.timeEntry.stream()
+                .filter(entry -> entry.category.equals(category))
+                .map(entry -> entry.code)
+                .findFirst()
+                .orElseGet(TimeData.TimeCode::unknown);
+    }
+
+    private UpdateSessionTimeCode(Window parent, List<Sessions.SessionRow> sessions, TimeData.TimeCategory category, TimeData.TimeCode newCode) {
         super(parent);
+
+        this.sessions = sessions;
+        this.category = category;
 
         setTitle("Update Session Time Code");
 
@@ -22,111 +55,71 @@ public class UpdateSessionTimeCode extends JDialog {
         setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
 
         JButton apply = new JButton("Apply");
+        JButton applyAll = new JButton("Apply to All");
         JButton skip = new JButton("Skip");
-
-        // session #X
-        // start time            stop time
-        //
-        // Current Time Entry
-        // category - code
-        //
-        // New Time Entry
-        // category - code
-        //
-        // apply skip
 
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.gridx = 0;
         gbc.gridy = 0;
-        gbc.weightx = 0;
-        gbc.weighty = 0;
-        gbc.fill = GridBagConstraints.NONE;
+        gbc.insets = new Insets(2, 10, 2, 10);
 
         setLayout(new GridBagLayout());
 
-        add(new JLabel("Update Time Code for Time Category: " + category.name), gbc);
-        gbc.gridy++;
-
-        JLabel sessionNumber = new JLabel("Session #0");
-        add(sessionNumber, gbc);
-        gbc.gridy++;
-
-        JLabel currentTimeCode = new JLabel("Current Time Code: ");
-        add(currentTimeCode, gbc);
-        gbc.gridy++;
-
-        JLabel newTimeCode = new JLabel("New Time Code: " + newCode.name);
-        add(newTimeCode, gbc);
-        gbc.gridy++;
+        for (JLabel label : List.of(new JLabel("Update Time Code for Time Category: " + category.name), sessionNumber, sessionStart, currentTimeCode, new JLabel("New Time Code: " + newCode.name))) {
+            add(label, gbc);
+            gbc.gridy++;
+        }
 
         JPanel buttons = new JPanel(new FlowLayout());
         buttons.add(apply);
+        buttons.add(applyAll);
         buttons.add(skip);
 
         add(buttons, gbc);
-        gbc.gridy++;
 
-        ActionListener listener = e -> {
-            Sessions.SessionRow sessionRow = sessions.get(currentSession);
-            Optional<TimeData.TimeEntry> entry = sessionRow.timeEntry.stream()
-                    .filter(timeEntry -> timeEntry.category == category)
-                    .findFirst();
-
-            // TODO this probably causes issues, but we should never run into an empty entry
-            if (!entry.isEmpty() && e != null && e.getSource() == apply) {
-                sessionRow.modified = true;
-                sessionRow.timeEntry.remove(entry.get());
-                sessionRow.timeEntry.add(new TimeData.TimeEntry(entry.get().category, newCode));
+        apply.addActionListener(e -> {
+            changeCode(sessions.get(currentSession), newCode);
+            next();
+        });
+        applyAll.addActionListener(e -> {
+            for (int i = currentSession; i < sessions.size(); i++) {
+                changeCode(sessions.get(i), newCode);
             }
+            dispose();
+        });
+        skip.addActionListener(e -> next());
 
-            currentSession++;
-
-            if (currentSession >= sessions.size()) {
-                UpdateSessionTimeCode.this.dispose();
-                return;
-            }
-
-            sessionRow = sessions.get(currentSession);
-            entry = sessionRow.timeEntry.stream()
-                    .filter(timeEntry -> timeEntry.category == category)
-                    .findFirst();
-
-            while (entry.isEmpty() && currentSession < sessions.size()) {
-                currentSession++;
-
-                if (currentSession >= sessions.size()) {
-                    UpdateSessionTimeCode.this.dispose();
-                    return;
-                }
-
-                sessionRow = sessions.get(currentSession);
-                entry = sessionRow.timeEntry.stream()
-                        .filter(timeEntry -> timeEntry.category == category)
-                        .findFirst();
-            }
-
-            if (currentSession >= sessions.size()) {
-                UpdateSessionTimeCode.this.dispose();
-                return;
-            }
-
-            sessionNumber.setText("Session #" + (currentSession + 1));
-            currentTimeCode.setText("Current Time Code: " + entry.get().code.name);
-        };
-        apply.addActionListener(listener);
-        skip.addActionListener(listener);
-
-        Sessions.SessionRow sessionRow = sessions.get(currentSession);
-        Optional<TimeData.TimeEntry> entry = sessionRow.timeEntry.stream()
-                .filter(timeEntry -> timeEntry.category == category)
-                .findFirst();
-
-        sessionNumber.setText("Session #1");
-        currentTimeCode.setText("Current Time Code: " + entry.get().code.name);
+        displaySession();
 
         pack();
 
         // center on the main frame
         setLocationRelativeTo(parent);
+    }
+
+    private void changeCode(Sessions.SessionRow session, TimeData.TimeCode newCode) {
+        session.modified = true;
+        // also remove unknown, it's only there for sessions that don't have any categories
+        session.timeEntry.removeIf(entry -> entry.category.equals(category) || entry.category.id == 0);
+        session.timeEntry.add(new TimeData.TimeEntry(category, newCode));
+    }
+
+    private void next() {
+        currentSession++;
+
+        if (currentSession < sessions.size()) {
+            displaySession();
+        }
+        else {
+            dispose();
+        }
+    }
+
+    private void displaySession() {
+        Sessions.SessionRow session = sessions.get(currentSession);
+
+        sessionNumber.setText("Session " + (currentSession + 1) + " of " + sessions.size());
+        sessionStart.setText("Start: " + session.getStart().atZone(ZoneId.systemDefault()).format(FORMATTER));
+        currentTimeCode.setText("Current Time Code: " + currentCode(session, category).name);
     }
 }

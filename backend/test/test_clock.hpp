@@ -4,6 +4,14 @@
 
 #include <chrono>
 
+// midnight of the given day in UTC
+inline std::chrono::milliseconds date_to_ms(int month, int day, int year)
+{
+	auto ymd = std::chrono::year_month_day(std::chrono::year(year), std::chrono::month(month), std::chrono::day(day));
+
+	return std::chrono::duration_cast<std::chrono::milliseconds>(static_cast<std::chrono::sys_days>(ymd).time_since_epoch());
+}
+
 struct TestClock : Clock
 {
 	mutable std::chrono::milliseconds time = std::chrono::milliseconds(1737344039870); // 3:34 am, 20th January 2025

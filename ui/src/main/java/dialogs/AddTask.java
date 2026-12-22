@@ -29,6 +29,7 @@ public class AddTask extends JDialog {
     public AddTask(MainFrame mainFrame, Window parentWindow, int defaultParentID, boolean bulk) {
         super(parentWindow);
         openInstance = this;
+        activeRequests.clear();
 
         setModalityType(ModalityType.APPLICATION_MODAL);
         setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
@@ -73,14 +74,30 @@ public class AddTask extends JDialog {
         add.addActionListener(e -> {
             add.setEnabled(false);
 
-            int parentID = Integer.parseInt(parent.getText());
+            int parentID;
+
+            try {
+                parentID = Integer.parseInt(parent.getText().trim());
+            }
+            catch (NumberFormatException ex) {
+                JOptionPane.showMessageDialog(this, "Parent task ID must be a number, use 0 for no parent", "Invalid Parent", JOptionPane.ERROR_MESSAGE);
+                add.setEnabled(true);
+                return;
+            }
+
+            if (!mainFrame.isConnected()) {
+                JOptionPane.showMessageDialog(this, "Not connected to the server. The task was not added.", "Not Connected", JOptionPane.ERROR_MESSAGE);
+                add.setEnabled(true);
+                return;
+            }
+
             if (bulk) {
-                String[] names = name.getText().split(System.lineSeparator());
+                String[] names = name.getText().split("\\R");
 
                 List<CreateTask> packets = new ArrayList<>();
 
                 for (String s : names) {
-                    if (s.isEmpty()) {
+                    if (s.isBlank()) {
                         continue;
                     }
                     RequestID requestID = RequestID.nextRequestID();
@@ -115,13 +132,16 @@ public class AddTask extends JDialog {
                     if (!bulk) {
                         // don't allow extra lines when adding a single task
                         String text = name.getText();
-                        int beginIndex = text.indexOf(System.lineSeparator());
-                        if (beginIndex != -1) {
-                            name.setText(text.substring(0, beginIndex));
+                        String firstLine = text.lines().findFirst().orElse("");
+                        if (!firstLine.equals(text)) {
+                            name.setText(firstLine);
                         }
                     }
-                    add.setEnabled(!name.getText().isEmpty());
-                    add.doClick();
+                    // don't add the task a second time while waiting on the server
+                    if (activeRequests.isEmpty()) {
+                        add.setEnabled(!name.getText().isBlank());
+                        add.doClick();
+                    }
                 }
             }
         };
@@ -182,14 +202,26 @@ public class AddTask extends JDialog {
         setLocationRelativeTo(mainFrame);
     }
 
-    public void failureResponse(String message) {
+    public void failureResponse(int requestID, String message) {
+        activeRequests.remove((Integer) requestID);
+
         JOptionPane.showMessageDialog(this, message, "Failure", JOptionPane.ERROR_MESSAGE);
-        close();
+
+        if (activeRequests.isEmpty()) {
+            close();
+        }
     }
 
     public void close() {
-        openInstance = null;
-        AddTask.this.dispose();
+        dispose();
+    }
+
+    @Override
+    public void dispose() {
+        if (openInstance == this) {
+            openInstance = null;
+        }
+        super.dispose();
     }
 
     JPanel createFlow(String name, JComponent comp) {

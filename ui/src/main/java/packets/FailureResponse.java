@@ -12,7 +12,7 @@ public class FailureResponse implements Packet {
         FailureResponse response = new FailureResponse();
 
         response.requestID = input.readInt();
-        response.message = new String(input.readNBytes(input.readShort()));
+        response.message = Packet.parseString(input);
 
         return response;
     }

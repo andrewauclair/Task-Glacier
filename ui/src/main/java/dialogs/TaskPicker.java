@@ -18,6 +18,7 @@ import java.awt.event.MouseEvent;
 
 public class TaskPicker extends JDialog {
     public Task task = null;
+    private final Search search;
 
     public TaskPicker(MainFrame mainFrame, Task selectedTask) {
         super(mainFrame);
@@ -30,10 +31,8 @@ public class TaskPicker extends JDialog {
         JButton select = new JButton("Select");
         select.addActionListener(e -> TaskPicker.this.dispose());
 
-        Search search = new Search(mainFrame, true);
+        search = new Search(mainFrame, true);
         search.newTable.addListSelectionListener(e -> {
-            select.setEnabled(search.newTable.getSelectedRowCount() != 0);
-
             int selectedRow = search.newTable.getSelectedRow();
 
             if (selectedRow == -1) {
@@ -111,5 +110,13 @@ public class TaskPicker extends JDialog {
 
         // center on the main frame
         setLocationRelativeTo(mainFrame);
+    }
+
+    @Override
+    public void dispose() {
+        // otherwise every picker that was ever opened is still updated for every change
+        search.newTable.stopListening();
+
+        super.dispose();
     }
 }

@@ -1,18 +1,20 @@
 #include "bugzilla.hpp"
 #include "api.hpp"
 
+#include "packets/error.hpp"
 #include "packets/success_response.hpp"
 #include "packets/failure_response.hpp"
 
 #include <format>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 void Bugzilla::receive_info(const BugzillaInfoMessage& info, MicroTask& app, API& api, Database& database)
 {
 	BugzillaInstance* instance = nullptr;
 
-	if (info.instanceID._val == 0)
+	if (!m_bugzilla.contains(info.name))
 	{
 		m_bugzilla.emplace(info.name, BugzillaInstance(m_nextBugzillaID));
 		++m_nextBugzillaID;
@@ -35,43 +37,15 @@ void Bugzilla::receive_info(const BugzillaInfoMessage& info, MicroTask& app, API
 	send_info();
 
 	// get the field values from bugzilla
-	if (m_curl)
+	try
 	{
-		m_bugzilla.at(info.name).fields.clear();
-
-		std::string request = info.URL + "/rest/field/bug?api_key=" + info.apiKey;
-
-		auto result = m_curl->execute_request(request);
-
-		if (result)
-		{
-			simdjson::dom::parser parser;
-			auto json = simdjson::padded_string(result.value());
-			simdjson::dom::element doc = parser.parse(json);
-
-			for (auto field : doc["fields"])
-			{
-				auto name = std::string(std::string_view(field["name"]));
-
-				std::vector<std::string> values;
-
-				if (field.at_key("values").error() != simdjson::error_code::NO_SUCH_FIELD)
-				{
-					for (auto value : field["values"])
-					{
-						try
-						{
-							values.emplace_back(std::string_view(value["name"]));
-						}
-						catch (const simdjson::simdjson_error& ignore)
-						{
-						}
-					}
-				}
-
-				m_bugzilla.at(info.name).fields[name] = values;
-			}
-		}
+		load_fields(*instance);
+	}
+	catch (const std::exception& e)
+	{
+		// the configuration is saved. there's no point in trying a refresh if this didn't work
+		m_sender->send(std::make_unique<ErrorMessage>(std::format("Failed to load fields from Bugzilla '{}'. {}", info.name, e.what())));
+		return;
 	}
 
 	RequestMessage request(PacketType::BUGZILLA_REFRESH, RequestID(0));
@@ -79,43 +53,66 @@ void Bugzilla::receive_info(const BugzillaInfoMessage& info, MicroTask& app, API
 	perform_refresh(request, app, api, database);
 }
 
-void Bugzilla::build_group_by_task(BugzillaInstance& instance, MicroTask& app, API& api, TaskID parent, std::span<const std::string> groupTaskBy)
+simdjson::dom::element Bugzilla::request_json(simdjson::dom::parser& parser, const std::string& address)
 {
-	auto field = groupTaskBy[0];
-	groupTaskBy = groupTaskBy.subspan(1);
+	const auto result = m_curl->execute_request(address);
 
-	for (auto&& value : instance.fields[field])
+	if (!result)
 	{
-		Task* task = app.find_task_with_parent_and_name(value, parent);
-
-		if (!task)
-		{
-			// make sure the parent task isn't finished
-			if (app.find_task(parent) != nullptr)
-			{
-				app.find_task(parent)->state = TaskState::PENDING;
-			}
-
-			const auto result = app.create_task(value, parent, true);
-
-			if (result)
-			{
-				task = app.find_task(result.value());
-			}
-			else
-			{
-				int breakpoint = 0;
-			}
-		}
-
-		if (task && !groupTaskBy.empty())
-		{
-			build_group_by_task(instance, app, api, task->taskID(), groupTaskBy);
-		}
+		throw std::runtime_error("Could not connect to Bugzilla.");
 	}
+
+	simdjson::dom::element doc;
+
+	if (parser.parse(simdjson::padded_string(result.value())).get(doc) != simdjson::SUCCESS)
+	{
+		throw std::runtime_error("Bugzilla did not respond with JSON. Check the URL.");
+	}
+
+	// bugzilla reports errors (such as an invalid API key) with: { "error": true, "message": "..." }
+	std::string_view message;
+
+	if (doc["error"].error() == simdjson::SUCCESS && doc["message"].get(message) == simdjson::SUCCESS)
+	{
+		throw std::runtime_error(std::format("Bugzilla error: {}", message));
+	}
+	return doc;
 }
 
-Task* Bugzilla::parent_task_for_bug(BugzillaInstance& instance, MicroTask& app, API& api, const simdjson::dom::element& bug, TaskID currentParent, std::span<const std::string> groupTaskBy, std::vector<Task*>& new_tasks)
+void Bugzilla::load_fields(BugzillaInstance& instance)
+{
+	simdjson::dom::parser parser;
+	const auto doc = request_json(parser, instance.bugzillaURL + "/rest/field/bug?api_key=" + instance.bugzillaApiKey);
+
+	std::map<std::string, std::vector<std::string>> fields;
+
+	for (auto field : doc["fields"])
+	{
+		auto name = std::string(std::string_view(field["name"]));
+
+		std::vector<std::string> values;
+
+		if (field.at_key("values").error() != simdjson::error_code::NO_SUCH_FIELD)
+		{
+			for (auto value : field["values"])
+			{
+				try
+				{
+					values.emplace_back(std::string_view(value["name"]));
+				}
+				catch (const simdjson::simdjson_error&)
+				{
+				}
+			}
+		}
+
+		fields[name] = values;
+	}
+
+	instance.fields = std::move(fields);
+}
+
+Task* Bugzilla::parent_task_for_bug(MicroTask& app, const simdjson::dom::element& bug, TaskID currentParent, std::span<const std::string> groupTaskBy, std::vector<Task*>& new_tasks)
 {
 	auto field = groupTaskBy[0];
 	groupTaskBy = groupTaskBy.subspan(1);
@@ -142,16 +139,20 @@ Task* Bugzilla::parent_task_for_bug(BugzillaInstance& instance, MicroTask& app, 
 	if (!task)
 	{
 		// make sure the parent task isn't finished
-		if (app.find_task(currentParent) != nullptr)
+		if (auto* parent = app.find_task(currentParent))
 		{
-			app.find_task(currentParent)->state = TaskState::PENDING;
+			app.reopen_task(*parent);
 		}
 
 		const auto result = app.create_task(groupBy, currentParent, true);
 
+		if (!result)
+		{
+			throw std::runtime_error(result.error());
+		}
+
 		task = app.find_task(result.value());
 
-		//api.send_task_info(*task, true);
 		new_tasks.push_back(task);
 	}
 
@@ -159,7 +160,7 @@ Task* Bugzilla::parent_task_for_bug(BugzillaInstance& instance, MicroTask& app, 
 	{
 		return task;
 	}
-	return parent_task_for_bug(instance, app, api, bug, task->taskID(), groupTaskBy, new_tasks);
+	return parent_task_for_bug(app, bug, task->taskID(), groupTaskBy, new_tasks);
 }
 
 void Bugzilla::send_info()
@@ -178,232 +179,241 @@ void Bugzilla::send_info()
 
 void Bugzilla::perform_refresh(const RequestMessage& request, MicroTask& app, API& api, Database& database)
 {
+	TaskChanges changes;
+	std::string error;
+
+	// a refresh can change a lot of tasks, it's much faster to save them all together
+	const bool using_transaction = !database.transaction_in_progress();
+
+	if (using_transaction)
+	{
+		database.start_transaction(*m_sender);
+	}
+
 	try
 	{
-		std::pair<std::vector<Task*>, std::vector<Task*>> task_updates = refresh(request, app, api, database);
+		refresh(request, app, database, changes);
+	}
+	catch (const std::exception& e)
+	{
+		error = e.what();
+	}
 
-		if (request.requestID != RequestID(0))
-		{
-			m_sender->send(std::make_unique<SuccessResponse>(request.origin()));
-		}
+	if (using_transaction)
+	{
+		database.finish_transaction(*m_sender);
+	}
 
-		if (!task_updates.first.empty() || !task_updates.second.empty())
-		{
-			m_sender->send(std::make_unique<BasicMessage>(PacketType::BULK_TASK_INFO_START));
-		}
+	if (!error.empty())
+	{
+		m_sender->send(std::make_unique<FailureResponse>(request.origin(), error));
+	}
+	else if (request.requestID != RequestID(0))
+	{
+		m_sender->send(std::make_unique<SuccessResponse>(request.origin()));
+	}
 
-		for (Task* task : task_updates.first)
+	// always send the changes, even if the refresh failed part way through. otherwise the client wouldn't know about them
+	if (!changes.added.empty() || !changes.updated.empty())
+	{
+		BulkSend bulk(*m_sender);
+
+		m_sender->send(std::make_unique<BasicMessage>(PacketType::BULK_TASK_INFO_START));
+
+		for (Task* task : changes.added)
 		{
 			api.send_task_info(*task, true);
 		}
 
-		for (Task* task : task_updates.second)
+		for (Task* task : changes.updated)
 		{
 			api.send_task_info(*task, false);
 		}
 
-		if (!task_updates.first.empty() || !task_updates.second.empty())
-		{
-			m_sender->send(std::make_unique<BasicMessage>(PacketType::BULK_TASK_INFO_FINISH));
-		}
-	}
-	catch (const std::exception& e)
-	{
-		m_sender->send(std::make_unique<FailureResponse>(request.origin(), e.what()));
+		m_sender->send(std::make_unique<BasicMessage>(PacketType::BULK_TASK_INFO_FINISH));
 	}
 }
 
-std::pair<std::vector<Task*>, std::vector<Task*>> Bugzilla::refresh(const RequestMessage& request, MicroTask& app, API& api, Database& database)
+void Bugzilla::process_bugs(const simdjson::dom::element& doc, BugzillaInstance& info, MicroTask& app, TaskChanges& changes)
 {
-	std::pair<std::vector<Task*>, std::vector<Task*>> tasks_changed;
-
-	if (m_curl)
-	{
-		const auto now = m_clock->now();
-
-		for (auto&& [name, info] : m_bugzilla)
+	const auto bug_tasks = [&info]()
 		{
-			if (app.find_task(info.bugzillaRootTaskID) == nullptr)
+			std::vector<TaskID> tasks;
+
+			for (auto&& [bug, task] : info.bugToTaskID)
 			{
-				if (request.requestID != RequestID(0))
-				{
-					m_sender->send(std::make_unique<FailureResponse>(request.origin(), std::format("Root task {} does not exist", info.bugzillaRootTaskID)));
-				}
-				return tasks_changed;
+				tasks.push_back(task);
+			}
+			return tasks;
+		};
+
+	// remember the state of all the non-bug children of the root task. the ones we created will be finished if they don't have active bugs
+	std::map<TaskID, TaskState> helperTasks;
+	app.find_bugzilla_helper_tasks(info.bugzillaRootTaskID, bug_tasks(), helperTasks);
+
+	for (auto bug : doc["bugs"])
+	{
+		// find the parent for this task
+		Task* parent = app.find_task(info.bugzillaRootTaskID);
+
+		if (!info.bugzillaGroupTasksBy.empty())
+		{
+			parent = parent_task_for_bug(app, bug, info.bugzillaRootTaskID, info.bugzillaGroupTasksBy, changes.added);
+		}
+
+		// tasks can't be added to finished tasks. only touch the ones that are finished, one of these could be the active task
+		for (Task* next = parent; next; next = app.find_task(next->parentID()))
+		{
+			// changes to helper tasks are sent below
+			if (app.reopen_task(*next) && !helperTasks.contains(next->taskID()))
+			{
+				changes.updated.push_back(next);
 			}
 		}
 
-		for (auto&& [instanceName, info] : m_bugzilla)
+		const int bug_id = static_cast<int>(bug["id"].get_int64().value());
+
+		const bool cc_only = std::string_view(bug["assigned_to"]) != info.bugzillaUsername;
+
+		const auto name = std::format("{} - {}{}", bug_id, cc_only ? "(cc) " : "", std::string_view(bug["summary"]));
+
+		// check if we already have a task ID for this bug
+		auto iter = info.bugToTaskID.find(bug_id);
+
+		if (iter != info.bugToTaskID.end())
 		{
-			const bool initial_refresh = !info.lastBugzillaRefresh.has_value();
+			Task* task = app.find_task(iter->second);
 
-			const auto refresh = [&](const std::string& requestAddress) -> bool
+			if (!task)
 			{
-					auto result = m_curl->execute_request(requestAddress);
-
-					if (!result) return false;
-
-					simdjson::dom::parser parser;
-					auto json = simdjson::padded_string(result.value());
-					simdjson::dom::element doc = parser.parse(json);
-
-					std::vector<TaskID> bugTasks;
-					std::map<TaskID, TaskState> startingStates;
-
-					for (auto&& [bug, task] : info.bugToTaskID)
-					{
-						bugTasks.push_back(task);
-						startingStates[task] = app.find_task(task)->state;
-					}
-
-					// finish all the non-bug children of the root task. we'll find the parents and set them back to pending as we need them
-					std::map<TaskID, TaskState> helperTasks;
-					app.find_bugzilla_helper_tasks(info.bugzillaRootTaskID, bugTasks, helperTasks);
-
-					for (auto bug : doc["bugs"])
-					{
-						// check if we already have a task ID for this bug
-
-						// find the parent for this task
-						Task* parent = app.find_task(info.bugzillaRootTaskID);
-
-						if (!info.bugzillaGroupTasksBy.empty())
-						{
-							parent = parent_task_for_bug(info, app, api, bug, info.bugzillaRootTaskID, info.bugzillaGroupTasksBy, tasks_changed.first);
-						}
-
-						[&]()
-							{
-								Task* nextParent = parent;
-
-								while (nextParent)
-								{
-									nextParent->state = TaskState::PENDING;
-									nextParent->m_finishTime = std::nullopt;
-
-									nextParent = app.find_task(nextParent->parentID());
-								}
-							}();
-
-						auto id = bug["id"];
-						int bug_id = id.get_int64();
-
-						bool cc_only = std::string_view(bug["assigned_to"]) != info.bugzillaUsername;
-
-						auto iter = info.bugToTaskID.find(bug_id);
-
-						if (iter != info.bugToTaskID.end())
-						{
-							auto name = std::format("{} - {}{}", bug_id, cc_only ? "(cc) " : "", std::string_view(bug["summary"]));
-
-							Task* task = app.find_task(iter->second);
-
-							bool sendInfo = false;
-
-							if (task && name != task->m_name)
-							{
-								app.rename_task(iter->second, name);
-
-								sendInfo = true;
-							}
-
-							if (task && parent && parent->taskID() != task->parentID())
-							{
-								app.reparent_task(task->taskID(), parent->taskID());
-
-								sendInfo = true;
-							}
-
-							if (task && std::string_view(bug["status"]) == "RESOLVED")
-							{
-								app.finish_task(task->taskID());
-
-								sendInfo = true;
-							}
-
-							if (sendInfo)
-							{
-								//api.send_task_info(*task, false);
-								tasks_changed.second.push_back(task);
-							}
-						}
-						else if (parent)
-						{
-							const auto result = app.create_task(std::format("{} - {}{}", bug_id, cc_only ? "(cc) " : "", std::string_view(bug["summary"])), parent->taskID(), true);
-
-							auto* task = app.find_task(result.value());
-
-							//api.send_task_info(*task, true);
-							tasks_changed.first.push_back(task);
-
-							//info.bugToTaskID[i] = task->taskID();
-							info.bugToTaskID.emplace(bug_id, task->taskID());
-						}
-					}
-
-					bugTasks.clear();
-					startingStates.clear();
-
-					for (auto&& [bug, task] : info.bugToTaskID)
-					{
-						bugTasks.push_back(task);
-						startingStates[task] = app.find_task(task)->state;
-					}
-
-					for (auto&& [taskID, state] : helperTasks)
-					{
-						Task* task = app.find_task(taskID);
-
-						if (!app.task_has_active_bug_tasks(taskID, bugTasks))
-						{
-							app.finish_task(taskID);
-						}
-
-						if (task && task->state != state)
-						{
-							//api.send_task_info(*task, false);
-							tasks_changed.second.push_back(task);
-						}
-					}
-					return true;
-			};
-
-			std::string requestAddress = info.bugzillaURL + "/rest/bug?assigned_to=" + info.bugzillaUsername + "&api_key=" + info.bugzillaApiKey;
-
-			// not the initial refresh and not an internal request. only get latest changes
-			if (!initial_refresh && request.requestID != RequestID(0))
-			{
-				// YYYY-MM-DDTHH24:MI:SSZ
-
-				auto last_refresh_time = info.lastBugzillaRefresh.value_or(std::chrono::milliseconds(0));
-
-				auto time = std::chrono::system_clock::time_point(last_refresh_time);
-
-				std::chrono::year_month_day ymd = std::chrono::year_month_day{ std::chrono::floor<std::chrono::days>(time) };
-				std::chrono::hh_mm_ss hms = std::chrono::hh_mm_ss{ last_refresh_time - m_clock->midnight(time) };
-
-				requestAddress += "&last_change_time=" + std::format("{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z", (int)ymd.year(), (unsigned int)ymd.month(), (unsigned int)ymd.day(), hms.hours().count(), hms.minutes().count(), hms.seconds().count());
-			}
-			else
-			{
-				// find all bugs that are not resolved for the initial refresh
-				requestAddress += "&resolution=---";
+				continue;
 			}
 
-			bool assignedSuccess = refresh(requestAddress);
-			requestAddress.replace(requestAddress.find("assigned_to"), std::string("assigned_to").length(), "cc");
-			bool ccSuccess = refresh(requestAddress);
+			bool sendInfo = false;
 
-			if (assignedSuccess && ccSuccess)
+			if (name != task->m_name)
 			{
-				info.lastBugzillaRefresh = now;
+				app.rename_task(iter->second, name);
 
-				database.write_bugzilla_instance(info, *m_sender);
+				sendInfo = true;
 			}
+
+			if (parent && parent->taskID() != task->parentID())
+			{
+				app.reparent_task(task->taskID(), parent->taskID());
+
+				sendInfo = true;
+			}
+
+			if (std::string_view(bug["status"]) == "RESOLVED")
+			{
+				app.finish_task(task->taskID());
+
+				sendInfo = true;
+			}
+
+			if (sendInfo)
+			{
+				changes.updated.push_back(task);
+			}
+		}
+		else if (parent)
+		{
+			const auto result = app.create_task(name, parent->taskID(), true);
+
+			if (!result)
+			{
+				throw std::runtime_error(result.error());
+			}
+
+			auto* task = app.find_task(result.value());
+
+			changes.added.push_back(task);
+
+			info.bugToTaskID.emplace(bug_id, task->taskID());
 		}
 	}
 
-	return tasks_changed;
+	const auto bugTasks = bug_tasks();
+
+	for (auto&& [taskID, state] : helperTasks)
+	{
+		Task* task = app.find_task(taskID);
+
+		if (!task)
+		{
+			continue;
+		}
+
+		// never finish tasks that the user created or a task that is being worked on
+		if (task->serverControlled && task->state == TaskState::PENDING && !app.task_has_active_bug_tasks(taskID, bugTasks))
+		{
+			app.finish_task(taskID);
+		}
+
+		if (task->state != state)
+		{
+			changes.updated.push_back(task);
+		}
+	}
+}
+
+void Bugzilla::refresh(const RequestMessage& request, MicroTask& app, Database& database, TaskChanges& changes)
+{
+	const auto now = m_clock->now();
+
+	for (auto&& [name, info] : m_bugzilla)
+	{
+		if (app.find_task(info.bugzillaRootTaskID) == nullptr)
+		{
+			throw std::runtime_error(std::format("Root task {} does not exist", info.bugzillaRootTaskID));
+		}
+	}
+
+	for (auto&& [instanceName, info] : m_bugzilla)
+	{
+		std::string requestAddress = info.bugzillaURL + "/rest/bug?assigned_to=" + info.bugzillaUsername + "&api_key=" + info.bugzillaApiKey;
+
+		// not the initial refresh and not an internal request. only get latest changes
+		if (info.lastBugzillaRefresh.has_value() && request.requestID != RequestID(0))
+		{
+			// YYYY-MM-DDTHH24:MI:SSZ
+			const auto last_refresh = std::chrono::floor<std::chrono::seconds>(std::chrono::sys_time<std::chrono::milliseconds>(info.lastBugzillaRefresh.value()));
+
+			requestAddress += std::format("&last_change_time={:%Y-%m-%dT%H:%M:%SZ}", last_refresh);
+		}
+		else
+		{
+			// find all bugs that are not resolved for the initial refresh
+			requestAddress += "&resolution=---";
+		}
+
+		std::string ccRequestAddress = requestAddress;
+		ccRequestAddress.replace(ccRequestAddress.find("assigned_to"), std::string("assigned_to").length(), "cc");
+
+		// make both of the requests before making any changes
+		simdjson::dom::parser assignedParser;
+		simdjson::dom::parser ccParser;
+
+		const auto assigned = request_json(assignedParser, requestAddress);
+		const auto cc = request_json(ccParser, ccRequestAddress);
+
+		try
+		{
+			process_bugs(assigned, info, app, changes);
+			process_bugs(cc, info, app, changes);
+
+			info.lastBugzillaRefresh = now;
+		}
+		catch (...)
+		{
+			// save the bugs that we did create tasks for. otherwise they would all be created again the next time the server starts
+			database.write_bugzilla_instance(info, *m_sender);
+			throw;
+		}
+
+		database.write_bugzilla_instance(info, *m_sender);
+	}
 }
 
 void Bugzilla::load_instance(const BugzillaInstance& instance)

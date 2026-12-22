@@ -1,14 +1,15 @@
 #include "database.hpp"
 #include "api.hpp"
 
+#include <SQLiteCpp/Transaction.h>
+#include <SQLiteCpp/VariadicBind.h>
+
 #include <format>
-#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
 
 #include "packets/error.hpp"
-
-#ifdef TG_ENABLE_LOG_STATEMENTS
-extern std::ofstream logfile;
-#endif
 
 /*
 * Database Versions for Reference
@@ -31,68 +32,132 @@ static std::vector<std::string> split(const std::string& s, char delim) {
 	return result;
 }
 
-DatabaseImpl::DatabaseImpl(const std::string& file, PacketSender& sender)
-	: m_database(file, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE)
+// anything the user needs to know about is also sent to the client as an ErrorMessage, which ends up in the log file
+static void log_database(const std::string& message)
 {
+	std::cerr << std::format("[{:%m/%d/%y %H:%M:%S}] [DB] {}\n", std::chrono::system_clock::now(), message);
+}
+
+template<typename... Args>
+void DatabaseImpl::execute(const char* sql, const Args&... args)
+{
+	SQLite::Statement statement(m_database, sql);
+	SQLite::bind(statement, args...);
+	statement.exec();
+}
+
+template<typename Func>
+bool DatabaseImpl::write(PacketSender& sender, const char* description, Func&& func)
+{
+	bool started = false;
+
 	try
 	{
-		m_database.exec("PRAGMA journal_mode=WAL;");
-		m_database.exec("PRAGMA synchronous=NORMAL;");
+		// a savepoint works like a transaction, but can also be used when there is already a transaction in progress
+		m_database.exec("SAVEPOINT tg_write");
+		started = true;
 
-		m_database.exec("create table if not exists tasks (TaskID integer PRIMARY KEY, Name text, ParentID integer, State integer, CreateTime bigint, FinishTime bigint, Locked integer, ServerControlled integer, IndexInParent integer)");
-		m_database.exec("create table if not exists timeEntryCategory (TimeCategoryID integer PRIMARY KEY, TimeCategoryName text)");
-		m_database.exec("create table if not exists timeEntryCode (TimeCategoryID integer, TimeCodeID integer, TimeCodeName text, Archived integer, PRIMARY KEY (TimeCategoryID, TimeCodeID))");
-		m_database.exec("create table if not exists timeEntryTask (TaskID integer, TimeCategoryID integer, TimeCodeID integer, PRIMARY KEY (TaskID, TimeCategoryID))");
-		m_database.exec("create table if not exists timeEntrySession (TaskID integer, SessionIndex integer, TimeCategoryID integer, TimeCodeID integer, StartTime bigint, StopTime bigint, PRIMARY KEY (TaskID, SessionIndex, TimeCategoryID))");
-		m_database.exec("create table if not exists bugzilla (BugzillaInstanceID integer PRIMARY KEY, Name text, URL text, APIKey text, UserName text, RootTaskID integer, LastRefresh bigint)");
-		m_database.exec("create table if not exists bugzillaGroupBy (BugzillaInstanceID integer PRIMARY KEY, Field text)");
-		m_database.exec("create table if not exists bugzillaBugToTask (BugzillaInstanceID integer, BugID integer, TaskID integer, PRIMARY KEY (BugzillaInstanceID, BugID))");
-		m_database.exec("create table if not exists nextIDs (Name text PRIMARY KEY, ID integer)");
+		func();
 
-		SQLite::Statement get_version(m_database, "PRAGMA user_version;");
-		get_version.executeStep();
+		m_database.exec("RELEASE tg_write");
 
-		int version = get_version.getColumn(0);
-
-		switch (version)
-		{
-		case 1: // 1 - 0.3.3
-		{
-			// introduced a IndexInParent column to the tasks table. the values will be corrected when reordering in the UI
-			m_database.exec("alter table tasks add column IndexInParent integer");
-
-			std::map<int, int> nextIndex;
-
-			SQLite::Statement query(m_database, "select * from tasks");
-			query.executeStep();
-
-			while (query.hasRow())
-			{
-				int taskID = query.getColumn(0);
-				int parentID = query.getColumn(2);
-
-				m_database.exec(std::format("update tasks set IndexInParent = {} where TaskID = {}", nextIndex[parentID], taskID));
-				++nextIndex[parentID];
-
-				query.executeStep();
-			}
-			break;
-		}
-		case 2: // 2 - before 0.14.0
-		{
-			// introduced an Archived column to the time entry code table
-			m_database.exec("alter table timeEntryCode add column Archived integer default 0");
-
-			break;
-		}
-		}
-		SQLite::Statement set_version(m_database, std::format("PRAGMA user_version={};", CURRENT_DATABASE_VERSION));
-		set_version.executeStep();
+		return true;
 	}
 	catch (const std::exception& e)
 	{
-		sender.send(std::make_unique<ErrorMessage>(e.what()));
+		const std::string error = e.what();
+
+		log_database(std::format("Failed to write {}: {}", description, error));
+
+		if (started)
+		{
+			try
+			{
+				m_database.exec("ROLLBACK TO tg_write");
+				m_database.exec("RELEASE tg_write");
+			}
+			catch (const std::exception& rollback_error)
+			{
+				log_database(std::format("Failed to roll back {}: {}", description, rollback_error.what()));
+			}
+		}
+
+		sender.send(std::make_unique<ErrorMessage>(std::format("Failed to save {}. {}", description, error)));
 	}
+	return false;
+}
+
+void DatabaseImpl::add_column_if_missing(const std::string& table, const std::string& column, const std::string& definition)
+{
+	SQLite::Statement query(m_database, "select count(*) from pragma_table_info(?) where name = ?");
+	SQLite::bind(query, table, column);
+	query.executeStep();
+
+	if (query.getColumn(0).getInt() == 0)
+	{
+		m_database.exec(std::format("alter table {} add column {} {}", table, column, definition));
+	}
+}
+
+DatabaseImpl::DatabaseImpl(const std::string& file, PacketSender& sender)
+	: m_database(file, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE, 5000)
+{
+	m_database.exec("PRAGMA journal_mode=WAL;");
+	m_database.exec("PRAGMA synchronous=NORMAL;");
+
+	// create and upgrade as a single unit, so that a failure can't leave us with a half upgraded database.
+	// errors are not caught here. it isn't safe to continue with a database that doesn't have the tables we expect
+	SQLite::Transaction transaction(m_database);
+
+	m_database.exec("create table if not exists tasks (TaskID integer PRIMARY KEY, Name text, ParentID integer, State integer, CreateTime bigint, FinishTime bigint, Locked integer, ServerControlled integer, IndexInParent integer)");
+	m_database.exec("create table if not exists timeEntryCategory (TimeCategoryID integer PRIMARY KEY, TimeCategoryName text)");
+	m_database.exec("create table if not exists timeEntryCode (TimeCategoryID integer, TimeCodeID integer, TimeCodeName text, Archived integer, PRIMARY KEY (TimeCategoryID, TimeCodeID))");
+	m_database.exec("create table if not exists timeEntryTask (TaskID integer, TimeCategoryID integer, TimeCodeID integer, PRIMARY KEY (TaskID, TimeCategoryID))");
+	m_database.exec("create table if not exists timeEntrySession (TaskID integer, SessionIndex integer, TimeCategoryID integer, TimeCodeID integer, StartTime bigint, StopTime bigint, PRIMARY KEY (TaskID, SessionIndex, TimeCategoryID))");
+	m_database.exec("create table if not exists bugzilla (BugzillaInstanceID integer PRIMARY KEY, Name text, URL text, APIKey text, UserName text, RootTaskID integer, LastRefresh bigint)");
+	m_database.exec("create table if not exists bugzillaGroupBy (BugzillaInstanceID integer PRIMARY KEY, Field text)");
+	m_database.exec("create table if not exists bugzillaBugToTask (BugzillaInstanceID integer, BugID integer, TaskID integer, PRIMARY KEY (BugzillaInstanceID, BugID))");
+	m_database.exec("create table if not exists nextIDs (Name text PRIMARY KEY, ID integer)");
+
+	SQLite::Statement get_version(m_database, "PRAGMA user_version;");
+	get_version.executeStep();
+
+	const int version = get_version.getColumn(0);
+
+	// each upgrade builds on the previous one, so a database needs every upgrade since its version
+	if (version < 2) // before 0.4.0
+	{
+		// introduced a IndexInParent column to the tasks table. the values will be corrected when reordering in the UI
+		add_column_if_missing("tasks", "IndexInParent", "integer");
+
+		std::map<int, int> nextIndex;
+		std::vector<std::pair<int, int>> indexes;
+
+		SQLite::Statement query(m_database, "select TaskID, ParentID from tasks where IndexInParent is null order by TaskID");
+
+		while (query.executeStep())
+		{
+			indexes.emplace_back(query.getColumn(0).getInt(), nextIndex[query.getColumn(1).getInt()]++);
+		}
+
+		for (auto&& [taskID, index] : indexes)
+		{
+			execute("update tasks set IndexInParent = ? where TaskID = ?", index, taskID);
+		}
+	}
+
+	if (version < 3) // before 0.14.0
+	{
+		// introduced an Archived column to the time entry code table
+		add_column_if_missing("timeEntryCode", "Archived", "integer default 0");
+	}
+
+	if (version < CURRENT_DATABASE_VERSION)
+	{
+		m_database.exec(std::format("PRAGMA user_version={};", CURRENT_DATABASE_VERSION));
+	}
+
+	transaction.commit();
 }
 
 void DatabaseImpl::load(Bugzilla& bugzilla, MicroTask& app, API& api)
@@ -105,108 +170,116 @@ void DatabaseImpl::load(Bugzilla& bugzilla, MicroTask& app, API& api)
 
 void DatabaseImpl::write_task(const Task& task, PacketSender& sender)
 {
-	bool using_transaction = false;
+	write(sender, "task", [&]() { write_task_rows(task); });
+}
 
-	if (!m_transaction_in_progress)
+void DatabaseImpl::write_task_rows(const Task& task)
+{
+	const int taskID = task.taskID()._val;
+
+	execute("insert or replace into tasks (TaskID, Name, ParentID, State, CreateTime, FinishTime, Locked, ServerControlled, IndexInParent) values(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		taskID,
+		task.m_name,
+		task.parentID()._val,
+		static_cast<int>(task.state),
+		static_cast<std::int64_t>(task.createTime().count()),
+		static_cast<std::int64_t>(task.m_finishTime.value_or(std::chrono::milliseconds(0)).count()),
+		static_cast<int>(task.locked),
+		static_cast<int>(task.serverControlled),
+		task.indexInParent);
+
+	// replace all the time entry and sessions, otherwise anything that was removed would come back on the next load
+	execute("delete from timeEntryTask where TaskID = ?", taskID);
+	execute("delete from timeEntrySession where TaskID = ?", taskID);
+
+	SQLite::Statement insert_entry(m_database, "insert or replace into timeEntryTask (TaskID, TimeCategoryID, TimeCodeID) values(?, ?, ?)");
+
+	for (const TimeEntry& entry : task.timeEntry)
 	{
-		start_transaction(sender);
-		using_transaction = true;
+		SQLite::bind(insert_entry, taskID, entry.category.id._val, entry.code.id._val);
+		insert_entry.exec();
+		insert_entry.reset();
 	}
 
-	SQLite::Statement insert(m_database, "insert or replace into tasks values(?, ?, ?, ?, ?, ?, ?, ?, ?)");
-	insert.bind(1, task.taskID()._val);
-	insert.bind(2, task.m_name);
-	insert.bind(3, task.parentID()._val);
-	insert.bind(4, static_cast<int>(task.state));
-	insert.bind(5, task.createTime().count());
-	insert.bind(6, task.m_finishTime.value_or(std::chrono::milliseconds(0)).count());
-	insert.bind(7, task.locked);
-	insert.bind(8, task.serverControlled);
-	insert.bind(9, task.indexInParent);
+	SQLite::Statement insert_session(m_database, "insert or replace into timeEntrySession (TaskID, SessionIndex, TimeCategoryID, TimeCodeID, StartTime, StopTime) values(?, ?, ?, ?, ?, ?)");
 
-	try
-	{
-		insert.exec();
-	}
-	catch (const std::exception& e)
-	{
-		sender.send(std::make_unique<ErrorMessage>(e.what()));
-	}
+	std::int32_t index = 0;
 
-	write_task_time_entry(task, sender);
-	write_sessions(task, sender);
-
-	if (using_transaction)
+	for (const TaskTimes& times : task.m_times)
 	{
-		finish_transaction(sender);
+		const std::int64_t start = times.start.count();
+		const std::int64_t stop = times.stop.value_or(std::chrono::milliseconds(0)).count();
+
+		const auto insert = [&](int categoryID, int codeID)
+			{
+				SQLite::bind(insert_session, taskID, index, categoryID, codeID, start, stop);
+				insert_session.exec();
+				insert_session.reset();
+			};
+
+		if (times.timeEntry.empty())
+		{
+			insert(0, 0);
+		}
+
+		for (const TimeEntry& entry : times.timeEntry)
+		{
+			insert(entry.category.id._val, entry.code.id._val);
+		}
+
+		index++;
 	}
 }
 
 void DatabaseImpl::write_next_task_id(TaskID nextID, PacketSender& sender)
 {
-	SQLite::Statement insert(m_database, "insert or replace into nextIDs values ('task', ?)");
-	insert.bind(1, nextID._val);
-
-	try
-	{
-		insert.exec();
-	}
-	catch (const std::exception& e)
-	{
-		sender.send(std::make_unique<ErrorMessage>(e.what()));
-	}
+	write(sender, "next task ID", [&]() { execute("insert or replace into nextIDs values ('task', ?)", nextID._val); });
 }
 
 void DatabaseImpl::write_bugzilla_instance(const BugzillaInstance& instance, PacketSender& sender)
 {
-	const bool using_transaction = !m_transaction_in_progress;
+	write(sender, "Bugzilla instance", [&]()
+		{
+			const int instanceID = instance.instanceID._val;
 
-	if (using_transaction)
-	{
-		start_transaction(sender);
-	}
+			execute("insert or replace into bugzilla values(?, ?, ?, ?, ?, ?, ?)",
+				instanceID,
+				instance.bugzillaName,
+				instance.bugzillaURL,
+				instance.bugzillaApiKey,
+				instance.bugzillaUsername,
+				instance.bugzillaRootTaskID._val,
+				static_cast<std::int64_t>(instance.lastBugzillaRefresh.value_or(std::chrono::milliseconds(0)).count()));
 
-	SQLite::Statement insert(m_database, "insert or replace into bugzilla values(?, ?, ?, ?, ?, ?, ?)");
-	insert.bind(1, instance.instanceID._val);
-	insert.bind(2, instance.bugzillaName);
-	insert.bind(3, instance.bugzillaURL);
-	insert.bind(4, instance.bugzillaApiKey);
-	insert.bind(5, instance.bugzillaUsername);
-	insert.bind(6, instance.bugzillaRootTaskID._val);
-	insert.bind(7, instance.lastBugzillaRefresh.value_or(std::chrono::milliseconds(0)).count());
+			std::string group_by_full;
 
-	try
-	{
-		insert.exec();
-	}
-	catch (const std::exception& e)
-	{
-		sender.send(std::make_unique<ErrorMessage>(e.what()));
-	}
+			for (const std::string& group_by : instance.bugzillaGroupTasksBy)
+			{
+				if (!group_by_full.empty())
+				{
+					group_by_full += ',';
+				}
+				group_by_full += group_by;
+			}
 
-	write_bugzilla_group_by(instance, sender);
-	write_bugzilla_bug_to_task(instance, sender);
+			execute("insert or replace into bugzillaGroupBy values(?, ?)", instanceID, group_by_full);
 
-	if (using_transaction)
-	{
-		finish_transaction(sender);
-	}
+			SQLite::Statement insert(m_database, "insert or replace into bugzillaBugToTask values(?, ?, ?)");
+
+			for (auto&& [bug, task] : instance.bugToTaskID)
+			{
+				SQLite::bind(insert, instanceID, bug, task._val);
+				insert.exec();
+				insert.reset();
+			}
+		});
 }
 
 void DatabaseImpl::write_next_bugzilla_instance_id(BugzillaInstanceID nextID, PacketSender& sender)
 {
-	SQLite::Statement insert(m_database, "insert or replace into nextIDs values ('bugzilla', ?)");
-	insert.bind(1, nextID._val);
-
-	try
-	{
-		insert.exec();
-	}
-	catch (const std::exception& e)
-	{
-		sender.send(std::make_unique<ErrorMessage>(e.what()));
-	}
+	write(sender, "next Bugzilla instance ID", [&]() { execute("insert or replace into nextIDs values ('bugzilla', ?)", nextID._val); });
 }
+
 void DatabaseImpl::load_time_entry(MicroTask& app)
 {
 	SQLite::Statement query_category(m_database, "SELECT * FROM timeEntryCategory");
@@ -236,7 +309,16 @@ void DatabaseImpl::load_time_entry(MicroTask& app)
 		std::string code_name = query_code.getColumn(2);
 		int archived = query_code.getColumn(3);
 
-		categories.at(TimeCategoryID(catID)).codes.emplace_back(TimeCodeID(codeID), code_name, archived != 0);
+		auto category = categories.find(TimeCategoryID(catID));
+
+		if (category != categories.end())
+		{
+			category->second.codes.emplace_back(TimeCodeID(codeID), code_name, archived != 0);
+		}
+		else
+		{
+			log_database(std::format("Ignoring time code {} ({}). Time category {} does not exist", code_name, codeID, catID));
+		}
 
 		query_code.executeStep();
 	}
@@ -253,8 +335,11 @@ void DatabaseImpl::load_time_entry(MicroTask& app)
 
 void DatabaseImpl::load_tasks(MicroTask& app)
 {
-	SQLite::Statement query(m_database, "SELECT * FROM tasks");
+	SQLite::Statement query(m_database, "SELECT TaskID, Name, ParentID, State, CreateTime, FinishTime, Locked, ServerControlled, IndexInParent FROM tasks");
 	query.executeStep();
+
+	SQLite::Statement query_time_entry(m_database, "SELECT * FROM timeEntryTask WHERE TaskID == ? ORDER BY TimeCategoryID ASC");
+	SQLite::Statement query_sessions(m_database, "SELECT * FROM timeEntrySession WHERE TaskID == ? ORDER BY SessionIndex ASC, TimeCategoryID ASC");
 
 	while (query.hasRow())
 	{
@@ -275,7 +360,7 @@ void DatabaseImpl::load_tasks(MicroTask& app)
 		task.locked = locked;
 		task.serverControlled = serverControlled;
 
-		SQLite::Statement query_time_entry(m_database, "SELECT * FROM timeEntryTask WHERE TaskID == ?");
+		query_time_entry.reset();
 		query_time_entry.bind(1, taskID);
 		query_time_entry.executeStep();
 
@@ -290,7 +375,10 @@ void DatabaseImpl::load_tasks(MicroTask& app)
 			query_time_entry.executeStep();
 		}
 
-		SQLite::Statement query_sessions(m_database, "SELECT * FROM timeEntrySession WHERE TaskID == ?; ORDER BY Index ASC;");
+		// the session index in the database might have gaps, rows with the same index are the same session
+		int current_index = -1;
+
+		query_sessions.reset();
 		query_sessions.bind(1, taskID);
 		query_sessions.executeStep();
 
@@ -304,7 +392,7 @@ void DatabaseImpl::load_tasks(MicroTask& app)
 
 			auto pair = app.timeCategories().find(TimeCategoryID(catID), TimeCodeID(codeID));
 
-			if (task.m_times.size() > index)
+			if (index == current_index)
 			{
 				task.m_times.back().timeEntry.emplace_back(pair.first, pair.second);
 			}
@@ -315,6 +403,7 @@ void DatabaseImpl::load_tasks(MicroTask& app)
 				times.timeEntry.emplace_back(pair.first, pair.second);
 
 				task.m_times.push_back(times);
+				current_index = index;
 			}
 
 			query_sessions.executeStep();
@@ -349,18 +438,14 @@ void DatabaseImpl::load_bugzilla_instances(Bugzilla& bugzilla, MicroTask& app)
 		instance.bugzillaApiKey = apiKey;
 		instance.bugzillaUsername = userName;
 		instance.bugzillaRootTaskID = TaskID(rootTaskID);
-		instance.lastBugzillaRefresh = std::chrono::milliseconds(last_refresh);
+		instance.lastBugzillaRefresh = last_refresh == 0 ? std::nullopt : std::optional(std::chrono::milliseconds(last_refresh));
 
 		SQLite::Statement query_group_by(m_database, "SELECT * FROM bugzillaGroupBy WHERE BugzillaInstanceID == ?");
 		query_group_by.bind(1, instanceID);
 
-		query_group_by.executeStep();
-
-		const auto groupBy = split(query_group_by.getColumn(1).getString(), ',');
-
-		for (const std::string& g : groupBy)
+		if (query_group_by.executeStep())
 		{
-			instance.bugzillaGroupTasksBy.push_back(g);
+			instance.bugzillaGroupTasksBy = split(query_group_by.getColumn(1).getString(), ',');
 		}
 
 		SQLite::Statement query_bug_to_task(m_database, "SELECT * FROM bugzillaBugToTask WHERE BugzillaInstanceID == ?");
@@ -409,218 +494,101 @@ void DatabaseImpl::load_next_ids(Bugzilla& bugzilla, MicroTask& app)
 	}
 }
 
-void DatabaseImpl::write_task_time_entry(const Task& task, PacketSender& sender)
-{
-	for (const TimeEntry& entry : task.timeEntry)
-	{
-		SQLite::Statement insert(m_database, "insert or replace into timeEntryTask values(?, ?, ?)");
-		insert.bind(1, task.taskID()._val);
-		insert.bind(2, entry.category.id._val);
-		insert.bind(3, entry.code.id._val);
-
-		execute_statement(insert, sender);
-	}
-}
-
-void DatabaseImpl::write_sessions(const Task& task, PacketSender& sender)
-{
-	std::int32_t index = 0;
-
-	for (const TaskTimes& times : task.m_times)
-	{
-		if (times.timeEntry.empty())
-		{
-			SQLite::Statement insert(m_database, "insert or replace into timeEntrySession values(?, ?, ?, ?, ?, ?)");
-			insert.bind(1, task.taskID()._val);
-			insert.bind(2, index);
-			insert.bind(3, 0);
-			insert.bind(4, 0);
-			insert.bind(5, times.start.count());
-			insert.bind(6, times.stop.value_or(std::chrono::milliseconds(0)).count());
-
-			execute_statement(insert, sender);
-		}
-
-		for (const TimeEntry& entry : times.timeEntry)
-		{
-			SQLite::Statement insert(m_database, "insert or replace into timeEntrySession values(?, ?, ?, ?, ?, ?)");
-			insert.bind(1, task.taskID()._val);
-			insert.bind(2, index);
-			insert.bind(3, entry.category.id._val);
-			insert.bind(4, entry.code.id._val);
-			insert.bind(5, times.start.count());
-			insert.bind(6, times.stop.value_or(std::chrono::milliseconds(0)).count());
-			
-			execute_statement(insert, sender);
-		}
-
-		index++;
-	}
-}
-
 void DatabaseImpl::remove_sessions(TaskID task, PacketSender& sender)
 {
-	SQLite::Statement remove(m_database, "delete from timeEntrySession where TaskID == ?");
-	remove.bind(1, task._val);
-
-	execute_statement(remove, sender);
+	write(sender, "removed sessions", [&]() { execute("delete from timeEntrySession where TaskID == ?", task._val); });
 }
 
 void DatabaseImpl::write_time_entry_config(const TimeCategory& entry, PacketSender& sender)
 {
-	SQLite::Statement insert_cat(m_database, "insert or replace into timeEntryCategory values (?, ?)");
-	insert_cat.bind(1, entry.id._val);
-	insert_cat.bind(2, entry.name);
+	write(sender, "time entry configuration", [&]()
+		{
+			execute("insert or replace into timeEntryCategory values (?, ?)", entry.id._val, entry.name);
 
-	execute_statement(insert_cat, sender);
-
-	for (const TimeCode& code : entry.codes)
-	{
-		SQLite::Statement insert(m_database, "insert or replace into timeEntryCode values (?, ?, ?, ?)");
-
-		insert.bind(1, entry.id._val);
-		insert.bind(2, code.id._val);
-		insert.bind(3, code.name);
-		insert.bind(4, code.archived);
-
-		execute_statement(insert, sender);
-	}
+			for (const TimeCode& code : entry.codes)
+			{
+				execute("insert or replace into timeEntryCode (TimeCategoryID, TimeCodeID, TimeCodeName, Archived) values (?, ?, ?, ?)", entry.id._val, code.id._val, code.name, static_cast<int>(code.archived));
+			}
+		});
 }
 
 void DatabaseImpl::write_next_time_category_id(TimeCategoryID nextID, PacketSender& sender)
 {
-	SQLite::Statement insert(m_database, "insert or replace into nextIDs values ('category', ?)");
-	insert.bind(1, nextID._val);
-
-	execute_statement(insert, sender);
+	write(sender, "next time category ID", [&]() { execute("insert or replace into nextIDs values ('category', ?)", nextID._val); });
 }
 
 void DatabaseImpl::write_next_time_code_id(TimeCodeID nextID, PacketSender& sender)
 {
-	SQLite::Statement insert(m_database, "insert or replace into nextIDs values ('code', ?)");
-	insert.bind(1, nextID._val);
-
-	execute_statement(insert, sender);
+	write(sender, "next time code ID", [&]() { execute("insert or replace into nextIDs values ('code', ?)", nextID._val); });
 }
 
 void DatabaseImpl::remove_time_category(const TimeCategory& entry, PacketSender& sender)
 {
-	SQLite::Statement remove_cat(m_database, "delete from timeEntryCategory where TimeCategoryID == ?");
-	remove_cat.bind(1, entry.id._val);
-
-	execute_statement(remove_cat, sender);
-
-	SQLite::Statement remove_code(m_database, "delete from timeEntryCode where TimeCategoryID == ?");
-	remove_code.bind(1, entry.id._val);
-
-	execute_statement(remove_code, sender);
+	write(sender, "removed time category", [&]()
+		{
+			execute("delete from timeEntryCategory where TimeCategoryID == ?", entry.id._val);
+			execute("delete from timeEntryCode where TimeCategoryID == ?", entry.id._val);
+		});
 }
 
 void DatabaseImpl::remove_time_code(const TimeCategory& entry, const TimeCode& code, PacketSender& sender)
 {
-	SQLite::Statement remove_code(m_database, "delete from timeEntryCode where TimeCodeID == ?");
-	remove_code.bind(1, code.id._val);
-
-	execute_statement(remove_code, sender);
+	write(sender, "removed time code", [&]() { execute("delete from timeEntryCode where TimeCodeID == ?", code.id._val); });
 }
 
 void DatabaseImpl::start_transaction(PacketSender& sender)
 {
-	SQLite::Statement start(m_database, "BEGIN TRANSACTION;");
-
-	if (execute_statement(start, sender))
+	if (m_transaction_in_progress)
 	{
+		return;
+	}
+
+	try
+	{
+		m_database.exec("BEGIN TRANSACTION;");
 		m_transaction_in_progress = true;
+	}
+	catch (const std::exception& e)
+	{
+		// not fatal, each write will be saved on its own instead
+		log_database(std::format("Failed to start transaction: {}", e.what()));
 	}
 }
 
 void DatabaseImpl::finish_transaction(PacketSender& sender)
 {
-	SQLite::Statement finish(m_database, "COMMIT;");
-
-	if (execute_statement(finish, sender))
+	if (!m_transaction_in_progress)
 	{
-		m_transaction_in_progress = false;
+		return;
+	}
+
+	m_transaction_in_progress = false;
+
+	try
+	{
+		m_database.exec("COMMIT;");
+	}
+	catch (const std::exception& e)
+	{
+		const std::string error = e.what();
+
+		log_database(std::format("Failed to commit transaction: {}", error));
+
+		// never leave the transaction open. everything we write from now on would become part of it and never be saved
+		try
+		{
+			m_database.exec("ROLLBACK;");
+		}
+		catch (const std::exception& rollback_error)
+		{
+			log_database(std::format("Failed to roll back transaction: {}", rollback_error.what()));
+		}
+
+		sender.send(std::make_unique<ErrorMessage>(std::format("Failed to save changes. {}", error)));
 	}
 }
 
 bool DatabaseImpl::transaction_in_progress() const
 {
 	return m_transaction_in_progress;
-}
-
-void DatabaseImpl::write_bugzilla_group_by(const BugzillaInstance& instance, PacketSender& sender)
-{
-	SQLite::Statement insert(m_database, "insert or replace into bugzillaGroupBy values(?, ?)");
-
-	std::string group_by_full;
-	bool first = true;
-
-	for (const std::string& group_by : instance.bugzillaGroupTasksBy)
-	{
-		if (!first)
-		{
-			group_by_full += ',';
-		}
-		first = false;
-
-		group_by_full += group_by;
-	}
-
-	insert.bind(1, instance.instanceID._val);
-	insert.bind(2, group_by_full);
-
-	execute_statement(insert, sender);
-}
-
-void DatabaseImpl::write_bugzilla_bug_to_task(const BugzillaInstance& instance, PacketSender& sender)
-{
-	for (auto&& [bug, task] : instance.bugToTaskID)
-	{
-		SQLite::Statement insert(m_database, "insert or replace into bugzillaBugToTask values(?, ?, ?)");
-		insert.bind(1, instance.instanceID._val);
-		insert.bind(2, bug);
-		insert.bind(3, task._val);
-
-		execute_statement(insert, sender);
-	}
-}
-
-bool DatabaseImpl::execute_statement(SQLite::Statement& statement, PacketSender& sender)
-{
-	try
-	{
-#ifdef TG_ENABLE_LOG_STATEMENTS
-		auto time = std::chrono::system_clock::now();
-
-		std::cout << std::format("[{:%m/%d/%y %H:%M:%S}]", time) << " [DB] Execute statement\n";
-
-		logfile << std::format("[{:%m/%d/%y %H:%M:%S}]", time) << " [DB] Execute statement\n";
-#endif
-
-		statement.exec();
-
-#ifdef TG_ENABLE_LOG_STATEMENTS
-		time = std::chrono::system_clock::now();
-
-		std::cout << std::format("[{:%m/%d/%y %H:%M:%S}]", time) << " [DB] Execute statement complete\n";
-
-		logfile << std::format("[{:%m/%d/%y %H:%M:%S}]", time) << " [DB] Execute statement complete";
-#endif
-
-		return true;
-	}
-	catch (const std::exception& e)
-	{
-#ifdef TG_ENABLE_LOG_STATEMENTS
-		auto time = std::chrono::system_clock::now();
-
-		std::cout << std::format("[{:%m/%d/%y %H:%M:%S}]", time) << " [DB] Execute statement failed\n";
-
-		logfile << std::format("[{:%m/%d/%y %H:%M:%S}]", time) << " [DB] Execute statement failed\n";
-#endif
-
-		sender.send(std::make_unique<ErrorMessage>(e.what()));
-	}
-	return false;
 }

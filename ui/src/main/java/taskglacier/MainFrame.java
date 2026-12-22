@@ -39,8 +39,6 @@ import util.FailOnThreadViolationRepaintManager;
 
 import javax.swing.*;
 import java.awt.*;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -54,7 +52,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.prefs.Preferences;
 
-import static java.time.temporal.TemporalAdjusters.previous;
+import static java.time.temporal.TemporalAdjusters.previousOrSame;
 
 public class MainFrame extends JFrame {
     public static Map<String, BugzillaInfo> bugzillaInfo = new HashMap<>();
@@ -62,9 +60,11 @@ public class MainFrame extends JFrame {
     ImageIcon appIcon16 = new ImageIcon(Objects.requireNonNull(System.getenv("TASK_GLACIER_DEV_INSTANCE") != null ? getClass().getResource("/work-in-progress (1).png") : getClass().getResource("/app-icon-16.png")));
     TrayIcon trayIcon = new TrayIcon(appIcon16.getImage(), "");
     TimeData timeData = new TimeData();
-    private Thread listen;
-    private Socket socket;
-    private ServerConnection connection = null;
+    // never null, sending packets while disconnected displays an error
+    private ServerConnection connection = new ServerConnection();
+    private boolean connected = false;
+    private boolean unspecifiedTaskActive = false;
+    private final StatusBar statusBar = new StatusBar();
     private TaskModel taskModel = new TaskModel();
     private SystemTrayDisplay systemTrayDisplay = new SystemTrayDisplay(this, trayIcon);
 
@@ -97,7 +97,6 @@ public class MainFrame extends JFrame {
 
         setTitle("Task Glacier (Not Connected)");
 
-        StatusBar statusBar = new StatusBar();
         taskModel.addListener(statusBar);
 
         gbc.gridy++;
@@ -171,9 +170,11 @@ public class MainFrame extends JFrame {
             try {
                 createConnection(preferences.get("IP-Address", null), preferences.getInt("Port", 0));
             }
-            catch (Exception ignored) {
+            catch (Exception e) {
+                e.printStackTrace();
             }
         }
+        statusBar.setConnected(isConnected());
 
         // refresh current daily and weekly reports every 5 minutes
         Timer timer = new Timer(5 * 60 * 1000, e1 -> {
@@ -287,7 +288,7 @@ public class MainFrame extends JFrame {
     }
 
     public boolean isConnected() {
-        return connection != null;
+        return connected;
     }
 
     public ServerConnection getConnection() {
@@ -299,60 +300,99 @@ public class MainFrame extends JFrame {
     }
 
     public void disconnect() {
-        if (socket != null) {
-            try {
-                socket.close();
-                connection.close();
-            }
-            catch (IOException ignored) {
-            }
-            socket = null;
-            connection = null;
-            listen = null;
-
-            setTitle("Task Glacier (Not Connected)");
-
-            ((MenuBar) getJMenuBar()).disconnected();
-
-            taskModel.clear();
+        if (!connected) {
+            return;
         }
+        connected = false;
+
+        connection.close();
+        connection = new ServerConnection();
+
+        unspecifiedTaskActive = false;
+
+        if (UnspecifiedTask.openInstance != null) {
+            UnspecifiedTask.openInstance.dispose();
+        }
+
+        setTitle("Task Glacier (Not Connected)");
+        setCursor(Cursor.getDefaultCursor());
+
+        ((MenuBar) getJMenuBar()).disconnected();
+        statusBar.setConnected(false);
+
+        bugzillaInfo.clear();
+        taskModel.clear();
+    }
+
+    /**
+     * The connection was closed by something other than the user. Make sure they know about it, no time is being recorded.
+     */
+    public void connectionLost(ServerConnection lost, String reason) {
+        if (!connected || lost != connection) {
+            return;
+        }
+
+        disconnect();
+
+        String message = "Lost the connection to the server. Changes can't be saved until it is connected again.";
+
+        // the main frame is usually hidden in the system tray
+        if (!isVisible()) {
+            trayIcon.displayMessage("Task Glacier", message, TrayIcon.MessageType.ERROR);
+        }
+        // don't block the caller, it could be in the middle of sending something
+        SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, message + (reason == null ? "" : "\n\n" + reason), "Connection Lost", JOptionPane.ERROR_MESSAGE));
     }
 
     public void createConnection(String ipAddress, int port) throws IOException {
-        socket = new Socket();
-        socket.connect(new InetSocketAddress(ipAddress, port), 500);
+        disconnect();
+
+        Socket socket = new Socket();
+
+        try {
+            socket.connect(new InetSocketAddress(ipAddress, port), 500);
+            socket.setTcpNoDelay(true);
+
+            connection = new ServerConnection(socket);
+        }
+        catch (IOException | IllegalArgumentException e) {
+            socket.close();
+            throw e;
+        }
+        connected = true;
 
         setTitle("Task Glacier (Connected - " + ipAddress + ":" + port + ")");
 
-        DataInputStream input = new DataInputStream(socket.getInputStream());
-        DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+        ServerConnection current = connection;
 
-        connection = new ServerConnection(input, output);
+        Thread listen = new Thread(() -> {
+            String reason = null;
 
-        listen = new Thread(() -> {
             try {
-                connection.run(this);
+                current.run(this);
             }
-            catch (Exception ignored) {
-                ignored.printStackTrace();
-                disconnect();
+            catch (IOException e) {
+                reason = e.getMessage();
             }
-        });
+            finally {
+                String finalReason = reason;
+                SwingUtilities.invokeLater(() -> connectionLost(current, finalReason));
+            }
+        }, "Server Connection");
+        listen.setDaemon(true);
         listen.start();
 
         ((MenuBar) getJMenuBar()).connected();
+        statusBar.setConnected(true);
 
-        Basic versionRequest = Basic.VersionRequest();
-        connection.sendPacket(versionRequest);
-
-        Basic requestConfig = Basic.RequestConfig();
-        connection.sendPacket(requestConfig);
+        connection.sendPacket(Basic.VersionRequest());
+        connection.sendPacket(Basic.RequestConfig());
     }
 
     public void receivedDailyReport(DailyReportMessage dailyReport) {
-        boolean userRequested = RequestDailyReportDialog.requestID != 0;
+        boolean userRequested = dailyReport.getRequestID() == RequestDailyReportDialog.requestID;
 
-        if (dailyReport.getRequestID() == RequestDailyReportDialog.requestID) {
+        if (userRequested) {
             RequestDailyReportDialog.requestID = 0;
         }
 
@@ -391,7 +431,11 @@ public class MainFrame extends JFrame {
             panel = new DailyReportPanel(this, dailyReport.getReport().getDate());
         }
         panel.update(dailyReport);
-        systemTrayDisplay.dailyReportPanel.update(dailyReport);
+
+        // the system tray only displays today, ignore the other reports that are open
+        if (isToday) {
+            systemTrayDisplay.dailyReportPanel.update(dailyReport);
+        }
 
         if (userRequested) {
             Docking.display(panel);
@@ -399,9 +443,9 @@ public class MainFrame extends JFrame {
     }
 
     public void receivedWeeklyReport(WeeklyReport weeklyReport) {
-        boolean userRequested = RequestWeeklyReportDialog.requestID != 0;
+        boolean userRequested = weeklyReport.getRequestID() == RequestWeeklyReportDialog.requestID;
 
-        if (weeklyReport.getRequestID() == RequestWeeklyReportDialog.requestID) {
+        if (userRequested) {
             RequestWeeklyReportDialog.requestID = 0;
         }
 
@@ -411,7 +455,7 @@ public class MainFrame extends JFrame {
 
         LocalDate now = LocalDate.now();
 
-        LocalDate sunday = now.with(previous(DayOfWeek.SUNDAY));
+        LocalDate sunday = now.with(previousOrSame(DayOfWeek.SUNDAY));
 
         int month = sunday.getMonthValue();
         int day = sunday.getDayOfMonth();
@@ -449,7 +493,9 @@ public class MainFrame extends JFrame {
     }
 
     public void startUnspecifiedTask() {
-        if (!isConnected()) {
+        // it can't be started again. the dialog must have been closed without picking a task, open it again
+        if (unspecifiedTaskActive) {
+            unspecifiedTaskActive();
             return;
         }
 
@@ -461,11 +507,29 @@ public class MainFrame extends JFrame {
     }
 
     public void unspecifiedTaskActive() {
+        unspecifiedTaskActive = true;
+
         mainFrame.setVisible(true);
 
-        systemTrayDisplay.setUnspecifiedTaskState(false);
-        UnspecifiedTask dialog = new UnspecifiedTask(this);
-        dialog.setVisible(true);
+        if (UnspecifiedTask.openInstance != null) {
+            UnspecifiedTask.openInstance.toFront();
+            return;
+        }
+
+        // the dialog blocks until it's closed, let the packet that got us here finish first
+        SwingUtilities.invokeLater(() -> {
+            if (unspecifiedTaskActive && UnspecifiedTask.openInstance == null) {
+                new UnspecifiedTask(this).setVisible(true);
+            }
+        });
+    }
+
+    public void unspecifiedTaskStopped() {
+        unspecifiedTaskActive = false;
+
+        if (UnspecifiedTask.openInstance != null) {
+            UnspecifiedTask.openInstance.dispose();
+        }
     }
 
     public SystemTrayDisplay getSystemTrayDisplay() {

@@ -95,7 +95,7 @@ public:
 			return std::unexpected(length.error());
 		}
 
-		if (std::distance(data.begin() + position, data.end()) < length.value())
+		if (length.value() < 0 || std::distance(data.begin() + position, data.end()) < length.value())
 		{
 			return std::unexpected(UnpackError::NOT_ENOUGH_BYTES);
 		}
@@ -138,7 +138,7 @@ inline ParseResult parse_packet(std::span<const std::byte> bytes, const TimeCate
 {
 	ParseResult result;
 
-	if (bytes.size() > 4)
+	if (bytes.size() >= 8)
 	{
 		std::int32_t raw_length;
 		std::memcpy(&raw_length, bytes.data(), sizeof(raw_length));
@@ -182,7 +182,7 @@ inline ParseResult parse_packet(std::span<const std::byte> bytes, const TimeCate
 		case EDIT_TASK_SESSION:
 		case ADD_TASK_SESSION:
 		case REMOVE_TASK_SESSION:
-			result.packet = std::make_unique<UpdateTaskTimesMessage>(UpdateTaskTimesMessage::unpack(bytes.subspan(4)).value());
+			result.packet = std::make_unique<UpdateTaskTimesMessage>(UpdateTaskTimesMessage::unpack(bytes.subspan(4), time_categories).value());
 			result.bytes_read = raw_length;
 			break;
 		case SUCCESS_RESPONSE:

@@ -178,11 +178,18 @@ std::vector<std::byte> UpdateTaskTimesMessage::pack() const
 	builder.add(stop.has_value());
 	builder.add(stop.value_or(0ms));
 	builder.add(checkForOverlaps);
-	
+
+	builder.add(static_cast<std::int32_t>(timeEntry.size()));
+	for (auto&& time : timeEntry)
+	{
+		builder.add(time.category.id);
+		builder.add(time.code.id);
+	}
+
 	return builder.build();
 }
 
-std::expected<UpdateTaskTimesMessage, UnpackError> UpdateTaskTimesMessage::unpack(std::span<const std::byte> data)
+std::expected<UpdateTaskTimesMessage, UnpackError> UpdateTaskTimesMessage::unpack(std::span<const std::byte> data, const TimeCategories& time_categories)
 {
 	auto parser = PacketParser(data);
 
@@ -202,6 +209,17 @@ std::expected<UpdateTaskTimesMessage, UnpackError> UpdateTaskTimesMessage::unpac
 		auto update = UpdateTaskTimesMessage(packetType.value(), requestID.value(), taskID.value(), start.value(), stopOpt);
 		update.sessionIndex = sessionIndex.value();
 		update.checkForOverlaps = checkForOverlaps.value();
+
+		const auto timeEntryCount = parser.parse_next_immediate<std::int32_t>();
+
+		for (std::int32_t i = 0; i < timeEntryCount; i++)
+		{
+			auto category = parser.parse_next_immediate<TimeCategoryID>();
+			auto code = parser.parse_next_immediate<TimeCodeID>();
+
+			auto entry = time_categories.find(category, code);
+			update.timeEntry.push_back(TimeEntry{ entry.first, entry.second });
+		}
 
 		return update;
 	}

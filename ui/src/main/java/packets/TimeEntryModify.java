@@ -44,8 +44,7 @@ public class TimeEntryModify extends RequestPacket {
         for (Category category : categories) {
             output.writeInt(category.type.ordinal());
             output.writeInt(category.id);
-            output.writeShort(category.name.length());
-            output.write(category.name.getBytes());
+            Packet.writeString(output, category.name);
         }
 
         output.writeInt(codes.size());
@@ -54,8 +53,7 @@ public class TimeEntryModify extends RequestPacket {
             output.writeInt(code.type.ordinal());
             output.writeInt(code.categoryIndex);
             output.writeInt(code.id);
-            output.writeShort(code.name.length());
-            output.write(code.name.getBytes());
+            Packet.writeString(output, code.name);
             output.writeByte(code.archived ? 1 : 0);
         }
     }

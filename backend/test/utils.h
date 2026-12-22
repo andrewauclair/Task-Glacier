@@ -16,6 +16,7 @@ struct curlRequestResponse
 {
 	std::string result;
 	std::string request;
+	bool failed = false; // the server could not be reached
 };
 
 struct curlTest : cURL
@@ -47,11 +48,11 @@ struct curlTest : cURL
 
 		requestResponse[current].request = request;
 		
-		auto result = requestResponse[current].result;
-		
+		const auto& response = requestResponse[current];
+
 		++current;
 
-		return result;
+		return response.failed ? std::nullopt : std::optional(response.result);
 	}
 };
 
@@ -95,9 +96,13 @@ struct TestPacketSender : PacketSender
 {
 	std::vector<std::unique_ptr<Message>> output;
 
-	void send(std::unique_ptr<Message> message) override
+protected:
+	void write(std::vector<std::unique_ptr<Message>> messages) override
 	{
-		output.emplace_back(std::move(message));
+		for (auto&& message : messages)
+		{
+			output.emplace_back(std::move(message));
+		}
 	}
 };
 

@@ -22,7 +22,6 @@ import javax.swing.*;
 import javax.swing.event.ListSelectionListener;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
-import javax.swing.tree.MutableTreeNode;
 import javax.swing.tree.TreeNode;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
@@ -30,6 +29,7 @@ import java.awt.datatransfer.Transferable;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.function.Predicate;
@@ -42,10 +42,12 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
     private MainFrame mainFrame;
     private DefaultMutableTreeNode rootNode;
     private TreeTableModel treeTableModel;
+    private boolean refreshPending = false;
     private DefaultTreeModel treeModel;
 
     public TaskTreeTable(MainFrame mainFrame, Task root, int taskID, boolean onlyStateConfigure, boolean readOnly, int selectionMode) {
-        rootNode = TreeUtils.buildTree(root, Task::getChildren, parent -> false);
+        // the tasks are added by the task model once it's loaded
+        rootNode = new DefaultMutableTreeNode(root);
 
         this.mainFrame = mainFrame;
 
@@ -268,39 +270,49 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
 //        renderer.setShowNumber(true); // true is default, this code is just for testing the false option.
 
         localTreeTableModel.bindTable(this, renderer);
-        localTreeTableModel.addExpandCollapseListener(new TreeTableModel.ExpandCollapseListener() {
-            @Override
-            public boolean nodeExpanding(TreeNode node) {
-                if (node.getChildCount() == 0) { // if a node is expanding but has no children, set it to allow no children.
-                    ((DefaultMutableTreeNode) node).setAllowsChildren(false);
-                }
-                return true;
-            }
-
-            @Override
-            public boolean nodeCollapsing(TreeNode node) {
-                return true;
-            }
-        });
         return localTreeTableModel;
+    }
+
+    // only shows as having children when there are children that aren't filtered
+    private class TaskNode extends DefaultMutableTreeNode {
+        TaskNode(Task task) {
+            super(task);
+        }
+
+        @Override
+        public boolean getAllowsChildren() {
+            Enumeration<TreeNode> children = children();
+
+            while (children.hasMoreElements()) {
+                if (!treeTableModel.isFiltered(children.nextElement())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public void stopListening() {
+        mainFrame.getTaskModel().removeListener(this);
     }
 
     @Override
     public void addTask(Task task) {
         DefaultMutableTreeNode parent = findTaskNode(rootNode, task.parentID);
-        if (parent == null) {
+
+        if (parent == null || findChildNode(parent, task) != null) {
             return;
         }
 
-        MutableTreeNode newChild = new DefaultMutableTreeNode(task);
+        // expand the parent for the first task, otherwise the new task wouldn't be displayed
+        boolean expand = parent == rootNode || !parent.getAllowsChildren();
 
-        parent.setAllowsChildren(true);
+        treeModel.insertNodeInto(new TaskNode(task), parent, 0);
 
-        treeModel.insertNodeInto(newChild, parent, 0);
-
-        if (task.parentID == taskID && parent.getChildCount() == 1) {
-            treeTableModel.expandTree();
+        if (expand) {
+            treeTableModel.expandNode(parent);
         }
+        scheduleRefresh();
     }
 
     @Override
@@ -309,36 +321,71 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
 
         if (node != null && node.getParent() != null) {
             treeModel.removeNodeFromParent(node);
+            scheduleRefresh();
         }
     }
 
     @Override
     public void updatedTask(Task task) {
-        DefaultMutableTreeNode node = findTaskNode(rootNode, task.id);
+        scheduleRefresh();
+    }
 
-        if (node != null) {
-            treeModel.nodeChanged(node);
+    // Changing a task can change which tasks are filtered, including the parents of the task when searching, and where the
+    // task is sorted. Updating the entire table is simple and always correct. Changes usually come in groups, so
+    // wait for all of them and update once.
+    private void scheduleRefresh() {
+        if (!refreshPending) {
+            refreshPending = true;
+            SwingUtilities.invokeLater(() -> {
+                refreshPending = false;
+                refresh();
+            });
+        }
+    }
 
-            if (task.state == TaskState.FINISHED) {
-                treeTableModel.refreshTree();
+    private void refresh() {
+        List<TreeNode> selected = new ArrayList<>();
 
-                Task parent = mainFrame.getTaskModel().getTask(task.parentID);
-                DefaultMutableTreeNode parentNode = findTaskNode(rootNode, task.parentID);
+        for (int row : getSelectedRows()) {
+            selected.add(treeTableModel.getNodeAtTableRow(row));
+        }
 
-                if (parent != null && parentNode != null) {
-                    boolean active = parent.children.stream()
-                            .anyMatch(task1 -> task1.state != TaskState.FINISHED);
+        getSelectionModel().setValueIsAdjusting(true);
 
-                    parentNode.setAllowsChildren(active);
+        treeTableModel.refreshTree();
+
+        for (TreeNode node : selected) {
+            int index = node == null || !treeTableModel.isVisible(node) ? -1 : treeTableModel.getModelIndexForTreeNode(node);
+
+            if (index >= 0 && index < getModel().getRowCount()) {
+                int row = convertRowIndexToView(index);
+
+                if (row != -1) {
+                    addRowSelectionInterval(row, row);
                 }
             }
         }
+        getSelectionModel().setValueIsAdjusting(false);
+    }
+
+    private static DefaultMutableTreeNode findChildNode(DefaultMutableTreeNode parent, Task task) {
+        Enumeration<TreeNode> children = parent.children();
+
+        while (children.hasMoreElements()) {
+            DefaultMutableTreeNode child = (DefaultMutableTreeNode) children.nextElement();
+
+            if (child.getUserObject() == task) {
+                return child;
+            }
+        }
+        return null;
     }
 
     public void setSelectedTask(Task task) {
         DefaultMutableTreeNode node = findTaskNode(rootNode, task.id);
 
-        if (node != null) {
+        // finished tasks and the root aren't displayed
+        if (node != null && node != rootNode && treeTableModel.isVisible(node)) {
             int index = treeTableModel.getModelIndexForTreeNode(node);
 
             index = convertRowIndexToView(index);
@@ -361,6 +408,7 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
     public void removeAllTasks() {
         rootNode.removeAllChildren();
         treeTableModel.refreshTree();
+        tasksToMove.clear();
     }
 
     private DefaultMutableTreeNode findTaskNode(DefaultMutableTreeNode currentParent, int parentID) {
@@ -390,8 +438,10 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
         return null;
     }
 
+    // the rows can change while dragging, remember the tasks instead
+    private final List<Task> tasksToMove = new ArrayList<>();
+
     class TaskTransferHandler extends TransferHandler {
-        private List<Integer> rows = new ArrayList<>();
 
         @Override
         public int getSourceActions(JComponent c) {
@@ -400,20 +450,17 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
 
         @Override
         protected Transferable createTransferable(JComponent c) {
-            int[] selectedRows = getSelectedRows();
+            tasksToMove.clear();
 
-            rows = new ArrayList<>();
-
-            for (int i = selectedRows.length - 1; i >= 0; i--) {
-                DefaultMutableTreeNode nodeAtTableRow = (DefaultMutableTreeNode) treeTableModel.getNodeAtTableRow(selectedRows[i]);
-                Task task = (Task) nodeAtTableRow.getUserObject();
+            for (int row : getSelectedRows()) {
+                Task task = (Task) ((DefaultMutableTreeNode) treeTableModel.getNodeAtTableRow(row)).getUserObject();
 
                 if (!task.serverControlled && !task.locked) {
-                    rows.add(selectedRows[i]);
+                    tasksToMove.add(task);
                 }
             }
 
-            if (rows.isEmpty()) {
+            if (tasksToMove.isEmpty()) {
                 return null;
             }
             return new StringSelection("");
@@ -430,53 +477,43 @@ public class TaskTreeTable extends JTable implements TaskModel.Listener {
                 return false;
             }
 
+            JTable.DropLocation dl = (JTable.DropLocation) support.getDropLocation();
+            DefaultMutableTreeNode dropNode = (DefaultMutableTreeNode) treeTableModel.getNodeAtTableRow(dl.getRow());
+
+            int parentID;
+            int index;
+            List<Task> tasks = new ArrayList<>(tasksToMove);
+
+            if (dropNode == null) {
+                // dropping after the last node on the tree, the server will correct the index
+                parentID = taskID;
+                index = Integer.MAX_VALUE;
+            }
+            else {
+                Task dropTask = (Task) dropNode.getUserObject();
+
+                // the drop row is always the row below where the insert line is
+                parentID = dl.isInsertRow() ? dropTask.parentID : dropTask.id;
+                index = dl.isInsertRow() ? dropTask.indexInParent : 0;
+
+                // each task is inserted before the previous one, move them in reverse to keep them in the same order
+                Collections.reverse(tasks);
+            }
+
+            // can't move a task into itself
+            for (Task parent = mainFrame.getTaskModel().getTask(parentID); parent != null; parent = parent.parent) {
+                if (tasks.contains(parent)) {
+                    return false;
+                }
+            }
+
             mainFrame.getConnection().sendPacket(Basic.BulkUpdateStart());
 
-            // send to server
-            for (int row : rows) {
-                DefaultMutableTreeNode nodeAtTableRow = (DefaultMutableTreeNode) treeTableModel.getNodeAtTableRow(row);
-                Task task = (Task) nodeAtTableRow.getUserObject();
-
-                JTable.DropLocation dl = (JTable.DropLocation) support.getDropLocation();
-
-                DefaultMutableTreeNode dropNode = (DefaultMutableTreeNode) treeTableModel.getNodeAtTableRow(dl.getRow());
-
-                // dropping after the last node on the tree
-                if (dropNode == null) {
-                    System.out.println("insert as last task in root list");
-
-
-                }
-                else {
-                    Task dropTask = (Task) dropNode.getUserObject();
-                    Task parentTask;
-
-                    // the drop row is always the row below where the insert line is
-                    if (dl.isInsertRow()) {
-                        parentTask = mainFrame.getTaskModel().getTask(dropTask.parentID);
-                    }
-                    else {
-                        parentTask = dropTask;
-                    }
-                    int index = dl.isInsertRow() ? dropTask.indexInParent : 0;
-
-                    if (parentTask == null) {
-                        System.out.println("insert with root as parent");
-
-                        UpdateTask update = new UpdateTask(RequestID.nextRequestID(), task.id, 0, task.name);
-                        update.indexInParent = index;
-                        mainFrame.getConnection().sendPacket(update);
-                    }
-                    else {
-                        System.out.println("Reparent '" + task.name + "' to '" + parentTask.name + "'");
-
-                        UpdateTask update = new UpdateTask(RequestID.nextRequestID(), task.id, parentTask.id, task.name);
-                        update.indexInParent = index;
-                        mainFrame.getConnection().sendPacket(update);
-                    }
-                    // move task: request id, task id, new parent id
-
-                }
+            for (Task task : tasks) {
+                UpdateTask update = new UpdateTask(RequestID.nextRequestID(), task);
+                update.parentID = parentID;
+                update.indexInParent = index;
+                mainFrame.getConnection().sendPacket(update);
             }
 
             mainFrame.getConnection().sendPacket(Basic.BulkUpdateFinish());

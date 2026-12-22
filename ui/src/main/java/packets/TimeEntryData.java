@@ -60,14 +60,12 @@ public class TimeEntryData implements Packet {
 
         for (TimeData.TimeCategory timeCategory : timeCategories) {
             output.writeInt(timeCategory.id);
-            output.writeShort(timeCategory.name.length());
-            output.write(timeCategory.name.getBytes());
+            Packet.writeString(output, timeCategory.name);
             output.writeByte(0); // archived
             output.writeInt(timeCategory.timeCodes.size());
             for (TimeData.TimeCode timeCode : timeCategory.timeCodes) {
                 output.writeInt(timeCode.id);
-                output.writeShort(timeCode.name.length());
-                output.write(timeCode.name.getBytes());
+                Packet.writeString(output, timeCode.name);
                 output.writeByte(0); // archived
             }
 

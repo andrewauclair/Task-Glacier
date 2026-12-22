@@ -926,7 +926,7 @@ TEST_CASE("Remove Session - Write to Database", "[database]")
 	api.process_packet(TaskMessage(PacketType::STOP_TASK, RequestID(4), TaskID(1)));
 	api.process_packet(TaskMessage(PacketType::START_TASK, RequestID(5), TaskID(1)));
 
-	auto remove = UpdateTaskTimesMessage(PacketType::REMOVE_TASK_SESSION, RequestID(1), TaskID(1), 10000ms, 20000ms);
+	auto remove = UpdateTaskTimesMessage(PacketType::REMOVE_TASK_SESSION, RequestID(1), TaskID(1), 1737344939870ms, 1737345839870ms);
 	remove.sessionIndex = 0;
 
 	api.process_packet(remove);

@@ -54,6 +54,14 @@ public:
 
 	std::vector<std::string> labels;
 
+	// the session currently being tracked, if there is one. don't assume that it's the last session in the list
+	TaskTimes* open_session()
+	{
+		auto result = std::find_if(m_times.rbegin(), m_times.rend(), [](const TaskTimes& times) { return !times.stop.has_value(); });
+
+		return result != m_times.rend() ? &*result : nullptr;
+	}
+
 	Task(std::string name, TaskID id, TaskID parentID, std::chrono::milliseconds createTime);
 
 	constexpr auto operator<=>(const Task&) const = default;
@@ -119,13 +127,22 @@ public:
 		Task* task;
 		DailyReport::TimePair time;
 	};
-	std::vector<FindTasksOnDay> find_tasks_on_day(int month, int year, int day);
+	// find all sessions that have time on the given day. now is used as the stop time for the active session
+	std::vector<FindTasksOnDay> find_tasks_on_day(const DateTimeRange& range, std::chrono::milliseconds now);
+
+	// find a task with a session that overlaps the given times. optionally ignoring a session (the one being edited)
+	const Task* find_overlap(std::chrono::milliseconds start, std::optional<std::chrono::milliseconds> stop, const TaskTimes* ignore = nullptr) const;
 
 	std::optional<std::string> start_task(TaskID id);
 	std::optional<std::string> start_task(TaskID id, std::chrono::milliseconds startTime);
 	std::optional<std::string> stop_task(TaskID id);
 	std::optional<std::string> finish_task(TaskID id);
 
+	// set a finished task back to pending, does nothing for tasks in any other state. returns true if the task was changed
+	bool reopen_task(Task& task);
+
+	// returns an error message if the task cannot be moved to the parent
+	std::optional<std::string> validate_reparent(TaskID id, TaskID new_parent_id);
 	std::optional<std::string> reparent_task(TaskID id, TaskID new_parent_id);
 	std::optional<std::string> rename_task(TaskID id, std::string_view name);
 
@@ -175,7 +192,13 @@ public:
 
 	void send_all_tasks()
 	{
+		BulkSend bulk(*m_sender);
+
 		m_sender->send(std::make_unique<BasicMessage>(PacketType::BULK_TASK_INFO_START));
+
+		std::unordered_map<TaskID, std::vector<TaskID>> children;
+
+		for_each_task_sorted([&](const Task& task) { children[task.parentID()].push_back(task.taskID()); });
 
 		std::vector<TaskID> parents;
 
@@ -192,23 +215,9 @@ public:
 					send_task_info(m_tasks.at(parent), false);
 				}
 
-				auto all_tasks = find_tasks_with_parent(parent);
-
-				std::sort(all_tasks.begin(), all_tasks.end(),
-					[](Task* a, Task* b)
-					{
-						return a->taskID() < b->taskID();
-					}
-				);
-
-				for (auto&& task : all_tasks)
+				if (auto result = children.find(parent); result != children.end())
 				{
-					// skip the unspecified task
-					if (task->taskID() == UNSPECIFIED_TASK)
-					{
-						continue;
-					}
-					next.push_back(task->taskID());
+					next.insert(next.end(), result->second.begin(), result->second.end());
 				}
 			}
 			parents = next;

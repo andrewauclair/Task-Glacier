@@ -66,21 +66,7 @@ public class TaskInfo implements Packet {
             List<TimeData.TimeEntry> timeEntry = new ArrayList<>();
 
             for (int j = 0; j < timeEntryCount; j++) {
-                TimeData.TimeCategory category = MainFrame.mainFrame.getTimeData().findTimeCategory(input.readInt());
-
-                if (category == null) {
-                    category = new TimeData.TimeCategory();
-                    category.name = "Unknown";
-                }
-
-                TimeData.TimeCode code = MainFrame.mainFrame.getTimeData().findTimeCode(input.readInt());
-
-                if (code == null) {
-                    code = new TimeData.TimeCode();
-                    code.name = "Unknown";
-                }
-
-                timeEntry.add(new TimeData.TimeEntry(category, code));
+                timeEntry.add(MainFrame.mainFrame.getTimeData().findTimeEntry(input.readInt(), input.readInt()));
             }
 
             Session time = new Session(startTime, stopPresent ? Optional.ofNullable(stopTime) : Optional.empty(), timeEntry);
@@ -96,7 +82,7 @@ public class TaskInfo implements Packet {
         int timeEntryCount = input.readInt();
 
         for (int i = 0; i < timeEntryCount; i++) {
-            info.timeEntry.add(new TimeData.TimeEntry(MainFrame.mainFrame.getTimeData().findTimeCategory(input.readInt()), MainFrame.mainFrame.getTimeData().findTimeCode(input.readInt())));
+            info.timeEntry.add(MainFrame.mainFrame.getTimeData().findTimeEntry(input.readInt(), input.readInt()));
         }
 
         return info;
@@ -113,8 +99,7 @@ public class TaskInfo implements Packet {
         output.writeInt(parentID);
         output.writeInt(state.ordinal());
         output.writeByte(newTask ? 1 : 0);
-        output.writeShort(name.length());
-        output.write(name.getBytes());
+        Packet.writeString(output, name);
     }
 
     public static class Session {
